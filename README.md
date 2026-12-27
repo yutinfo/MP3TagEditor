@@ -18,6 +18,7 @@ Desktop app สำหรับจัดการ MP3 metadata บน Windows ด
   - เลือก `JPG/PNG`
   - apply/remove กับหลายไฟล์
 - รองรับ rename ชื่อไฟล์ MP3
+- งานหลายไฟล์ (Save, Fill Title, ใส่/ลบปก) แสดงความคืบหน้าในแถบสถานะ และกด `Cancel` ได้
 - dark/light mode
 - confirm popup แบบธีมเดียวกับแอป
 
@@ -25,6 +26,10 @@ Desktop app สำหรับจัดการ MP3 metadata บน Windows ด
 - การแก้ไขแต่ละไฟล์ถูกเก็บเป็น draft แยกกันในแอป
 - ตอนกด `Save Selected Files` ระบบจะบันทึกข้อมูลของแต่ละไฟล์ตาม draft ของไฟล์นั้น
 - จะไม่เอาค่าที่โชว์อยู่บนหน้าจอไปทับทุกไฟล์แบบ broadcast
+- ไฟล์ที่ tag ไม่เปลี่ยนจะไม่ถูกเขียนซ้ำ วันที่แก้ไขของไฟล์จึงคงเดิม
+- ไฟล์เก่าที่ tag ยังไม่ใช่ UTF-8 จะถูกเขียนใหม่หนึ่งครั้งตอน Save ครั้งแรก แม้ไม่ได้แก้อะไร
+- ถ้าปิดหน้าต่างระหว่างบันทึก แอปจะเขียนไฟล์ที่กำลังเขียนอยู่ให้จบก่อนปิด ส่วนไฟล์ที่ยังไม่ถึงคิวจะไม่ถูกบันทึก
+- ลบข้อความในช่องแล้ว Save จะไม่ลบ tag เดิมในไฟล์
 
 ## Requirements
 - Python 3.10+ แนะนำบน Windows
@@ -41,18 +46,32 @@ pip install -r requirements.txt
 python main.py
 ```
 
-## Build EXE
+## Tests
 
-ใช้ไฟล์ batch:
+```bash
+python -m unittest tests.test_tag_utils tests.test_tree_index
+```
+
+ครอบคลุม `tag_utils.py` และโมเดลของ tree ใช้เวลาราว 20 วินาที ไม่เปิดหน้าต่าง ส่วนหน้าจอต้องเปิดแอปตรวจเอง
+
+## Build EXE
 
 ```bat
 build.bat
 ```
 
-หรือรันตรง:
+ได้โฟลเดอร์ `dist/MP3TagEditor/` ซึ่งต้องแจกทั้งโฟลเดอร์ ไม่ใช่เฉพาะไฟล์ EXE
+
+```bat
+build.bat onefile
+```
+
+ได้ไฟล์เดียวที่ `dist/MP3TagEditor.exe` แต่เปิดช้ากว่าราว 2 วินาที เพราะต้องแตกไฟล์ทุกครั้งที่เปิด
+
+หรือรัน PyInstaller ตรง:
 
 ```bash
-pyinstaller --onefile --windowed --name=MP3TagEditor main.py
+pyinstaller --noconfirm --onedir --windowed --name=MP3TagEditor main.py
 ```
 
 ## Project Structure
@@ -63,8 +82,12 @@ MP3TagEditor/
 ├── tag_utils.py
 ├── requirements.txt
 ├── build.bat
+├── tests/
+├── bench/
 ├── README.md
-└── AI-HANDOFF.md
+├── AI-HANDOFF.md
+├── CLAUDE.md
+└── PERF-PLAN.md
 ```
 
 ## Main Files
@@ -78,8 +101,14 @@ MP3TagEditor/
   - ID3 read/write helpers
   - cover art helpers
   - rename helper
+- `tests/`
+  - unit tests ของ `tag_utils.py` และโมเดลของ tree
+- `bench/`
+  - สคริปต์สร้างคลังเพลงจำลองและวัดความเร็ว
+- `PERF-PLAN.md`
+  - ผลวัดและเหตุผลของการออกแบบด้านประสิทธิภาพ
 - `AI-HANDOFF.md`
-  - บันทึกสถานะงานปัจจุบันสำหรับ AI หรือคนที่มารับช่วงต่อ
+  - บันทึกพฤติกรรมสำคัญสำหรับ AI หรือคนที่มารับช่วงต่อ
 
 ## Notes
 - รองรับชื่อไฟล์และ tag ภาษาไทย

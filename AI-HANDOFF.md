@@ -1,12 +1,10 @@
 # AI Handoff
 
-## Current Status
-- Project: `MP3TagEditor`
-- Latest committed version: `0f61268` (`Initial version`)
-- Current uncommitted work exists in:
-  - `main.py`
-  - `tag_utils.py`
-  - `requirements.txt`
+## Where To Look First
+- `CLAUDE.md` holds the commands, the architecture and the invariants to keep.
+- `PERF-PLAN.md` holds the performance measurements and the reasoning behind the current
+  design (virtualized canvas tree, background jobs, write elision, fast tag reader).
+- This file describes intended behavior.
 
 ## What Is Implemented
 - Desktop app with `customtkinter`
@@ -34,6 +32,8 @@
   - `Rename File` button for selected file
   - `Use Rename` button to copy rename text into title
 - Custom themed confirm popup using `customtkinter`
+- Bulk actions (Save, Fill Title, apply/remove cover) run as one background job at a time,
+  with progress in the status bar and a Cancel button
 
 ## Important Save Logic
 - Save behavior was changed from "broadcast current visible form to all checked files"
@@ -45,21 +45,33 @@
 - When clicking `Save Selected Files`:
   - app saves each checked file using that file's own draft
   - it does **not** copy the current screen values to every checked file automatically
+  - a checked file that was never opened is read in the background and saved with its own
+    tags
+- A file is written only when a tag frame would change
+  - a file whose text frames are not UTF-8 yet is rewritten by its first Save, then skipped
+  - a skipped file keeps its modification time
+- Blanking a field and saving does not clear the tag on disk
+- Closing the window during a save cancels the files not started yet and waits for the file
+  being written to finish; if a write failed, the window stays open to show the error
 
 ## Important Rename Logic
 - Rename changes only the filename, not tags automatically
 - Rename keeps `.mp3` extension
 - Rename blocks invalid Windows filename characters
 - After rename:
-  - tree reloads
-  - selection tries to follow the renamed file
-  - checked-state is restored as much as possible
+  - the row moves inside the tree model; the folder is not rescanned
+  - selection follows the renamed file
+  - drafts of every file, checked state, collapsed folders, the filter and the scroll
+    position are kept
 
 ## Important Cover Logic
 - Cover art uses ID3 `APIC`
-- Preview uses `Pillow`
-- `requirements.txt` now includes `Pillow`
-- If preview-related issues happen, inspect `_update_cover_preview()` in `main.py`
+- Preview uses `Pillow`; decoding runs on a background thread and thumbnails are cached
+- `requirements.txt` includes `Pillow`
+- If preview-related issues happen, inspect `_decode_thumbnail()` and
+  `_update_cover_preview()` in `main.py`
+- Applying a cover that a file already has, or removing a cover from a file without one,
+  does not write the file
 
 ## Main Files
 - `main.py`
@@ -74,28 +86,38 @@
   - cover art helpers
   - rename helper
 - `requirements.txt`
-  - includes `customtkinter`, `mutagen`, `pyinstaller`, `Pillow`
+  - includes `customtkinter` (pinned), `mutagen`, `pyinstaller`, `Pillow`
+- `tests/`
+  - unit tests for `tag_utils.py` and the tree model
+- `bench/`
+  - synthetic library generator and speed benchmarks
 
 ## Key Methods To Know
 - `main.py`
   - `_load_folder(...)`
   - `_on_file_select(...)`
+  - `_show_selection(...)`
   - `_store_current_file_draft()`
   - `_build_save_drafts(...)`
   - `_save()`
+  - `_start_job(...)`
   - `_rename_selected_file()`
+  - `_move_file_in_model(...)`
   - `_fill_titles()`
   - `_apply_cover()`
   - `_remove_cover()`
 - `tag_utils.py`
   - `list_mp3_tree(...)`
   - `load_mp3_tags(...)`
+  - `load_tags_and_cover(...)`
+  - `read_tags_bulk(...)`
+  - `fast_read_tags(...)`
   - `save_tags(...)`
-  - `save_tag_drafts_to_files(...)`
-  - `fill_titles_from_filenames(...)`
+  - `save_drafts_bulk(...)`
+  - `fill_titles_bulk(...)`
   - `get_cover_art(...)`
-  - `apply_cover_to_files(...)`
-  - `remove_cover_from_files(...)`
+  - `apply_cover_bulk(...)`
+  - `remove_cover_bulk(...)`
   - `rename_mp3_file(...)`
 
 ## Known Design Direction
@@ -109,16 +131,26 @@
   - `FIELDS`
   - `FIELD_LAYOUT`
   - `FIELD_LABELS`
-  - tag read/write helpers in `tag_utils.py`
+  - `FRAME_MAP` in `tag_utils.py`
+  - `tests/test_tag_utils.py`
 - If changing save logic, preserve per-file draft behavior unless intentionally redesigning it
 - If changing rename behavior, check interactions with:
   - selected file
   - checked files
   - `_file_drafts`
+  - `_baselines`
 - If changing tree behavior, verify:
   - folder selection state
   - collapsed visibility
-  - restored selection after reload
+  - selection and scroll position after a rename
+- The fast tag reader is not used by Save yet: `_FAST_READER_FOR_SAVE` in `main.py` stays
+  `False` until `bench/compare_fast_reader.py` reports 0 mismatches on a real music library
+
+## Known Issues
+- Opening another folder or closing the app discards unsaved drafts without a warning
+- A rename that changes only letter case reports success but the name does not change
+- A power loss or a full disk while a file is being written can damage that MP3, because
+  tags are written into the original file
 
 ## Suggested Next Improvement
 - Add an explicit bulk-apply mode such as:
