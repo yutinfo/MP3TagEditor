@@ -1,19 +1,21 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import queue
 import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
+from itertools import compress
 from tkinter import filedialog
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 # Windows DPI awareness constant (PROCESS_SYSTEM_DPI_AWARE)
 _DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = 1
-
-# Startup rendering timing constant (milliseconds)
-_WINDOW_DEICONIFY_DELAY_MS = 100
 
 # Debounce delay for the file/folder filter so tree visibility is not
 # recomputed on every keystroke (milliseconds)
@@ -24,12 +26,27 @@ _TK_SCALING_FACTOR = 1.0
 
 # Fixed height (px) of a single tree row. The folder tree is virtualized: only
 # the rows in the current viewport are rendered, so a constant row height lets us
-# map a scroll offset directly to a model index range. Keep this in sync with the
-# row's internal widget heights (checkbox 16px / name button 30px sit inside it).
+# map a scroll offset directly to a model index range. Before widget scaling.
 _TREE_ROW_HEIGHT = 33
+_TREE_CHECKBOX_SIZE = 16
+_TREE_MIN_ROW_WIDTH = 130  # kept for checkbox, arrow and count, however deep the row
 
 # How many model rows a single mouse-wheel notch scrolls.
 _TREE_WHEEL_ROWS = 3
+
+# How often the main thread shows a running bulk action's progress (milliseconds)
+_JOB_POLL_MS = 100
+
+# How long reading a selected file may take before the status bar says so (milliseconds)
+_LOADING_HINT_MS = 150
+
+# Cover preview: size in pixels, and how many decoded covers stay in memory
+_COVER_THUMB_PX = 180
+_COVER_CACHE_SIZE = 64
+
+# Whether Save may use tag_utils.fast_read_tags instead of mutagen. Keep it False until
+# bench/compare_fast_reader.py reports 0 mismatches on a real music library.
+_FAST_READER_FOR_SAVE = False
 
 # Resizable layout: folder-tree (left) panel width bounds and splitter, in pixels
 _LEFT_PANEL_DEFAULT_WIDTH = 340
@@ -49,24 +66,27 @@ if sys.platform == "win32":
 
 import customtkinter as ctk
 try:
-    from PIL import Image, ImageOps, ImageTk
+    from PIL import Image, ImageDraw, ImageOps, ImageTk
 except ImportError:
     Image = None
+    ImageDraw = None
     ImageOps = None
     ImageTk = None
 
 from tag_utils import (
-    build_title_from_filename,
-    CoverArt,
+    BulkResult,
     MP3TreeEntry,
-    apply_cover_to_files,
-    fill_titles_from_filenames,
-    get_cover_art,
+    TagRead,
+    apply_cover_bulk,
+    build_title_from_filename,
+    file_stamp,
+    fill_titles_bulk,
     list_mp3_tree,
-    load_mp3_tags,
+    load_tags_and_cover,
+    read_tags_bulk,
+    remove_cover_bulk,
     rename_mp3_file,
-    remove_cover_from_files,
-    save_tag_drafts_to_files,
+    save_drafts_bulk,
 )
 
 
@@ -98,6 +118,7 @@ C_TEXT = ("#0f172a", "#e6edf3")
 C_MUTED = ("#64748b", "#8b949e")
 C_ACCENT = ("#2563eb", "#3b82f6")
 C_ACCENT_HOVER = ("#1d4ed8", "#60a5fa")
+C_ON_ACCENT = ("#ffffff", "#ffffff")
 C_SUCCESS = ("#16a34a", "#22c55e")
 C_SUCCESS_HOVER = ("#15803d", "#4ade80")
 C_ROW_SELECTED = ("#dbeafe", "#1d3a6e")
@@ -106,6 +127,231 @@ C_ROW_HOVER = ("#eef4ff", "#1a2744")
 C_DOT_OK = ("#22c55e", "#22c55e")
 C_DOT_BUSY = ("#f59e0b", "#f59e0b")
 C_DOT_ERROR = ("#ef4444", "#ef4444")
+
+
+class _TreeIndex:
+    """Positions over the scan result, so tree operations never walk paths.
+
+    ``list_mp3_tree`` returns entries in depth-first order: a folder, then everything
+    below it, then the files of its parent. A folder's descendants are therefore the
+    contiguous range ``i + 1 .. subtree_end[i]``. This class holds structure only; the
+    checked / expanded state stays on ``App``.
+    """
+
+    def __init__(self, entries: List[MP3TreeEntry]) -> None:
+        count = len(entries)
+        self.entries = entries
+        self.parent = [-1] * count          # index of the folder holding the entry
+        self.subtree_end = [0] * count      # one past the last descendant
+        self.file_count = [0] * count       # files below a folder (0 for files)
+        self.search_key = [
+            e.relative_path.replace("\\", "/").lower() for e in entries
+        ]
+        self.is_file = bytearray(count)
+        self.folder_index: Dict[str, int] = {}   # folder relative path -> index
+        self.file_index: Dict[str, int] = {}     # file absolute path -> index
+
+        open_folders: List[int] = []
+        files_seen = 0
+        for i, entry in enumerate(entries):
+            while len(open_folders) > entry.depth:
+                folder = open_folders.pop()
+                self.subtree_end[folder] = i
+                self.file_count[folder] += files_seen
+            if open_folders:
+                self.parent[i] = open_folders[-1]
+            if entry.kind == "folder":
+                self.folder_index[entry.relative_path] = i
+                self.file_count[i] = -files_seen
+                open_folders.append(i)
+            else:
+                self.file_index[entry.path] = i
+                self.subtree_end[i] = i + 1
+                self.is_file[i] = 1
+                files_seen += 1
+        for folder in open_folders:
+            self.subtree_end[folder] = count
+            self.file_count[folder] += files_seen
+
+    def files(self) -> List[MP3TreeEntry]:
+        return list(compress(self.entries, self.is_file))
+
+    def ancestors(self, index: int) -> List[int]:
+        found = []
+        index = self.parent[index]
+        while index >= 0:
+            found.append(index)
+            index = self.parent[index]
+        return found
+
+    def visible_rows(self, collapsed: Iterable[int]) -> Sequence[int]:
+        """Entry indices shown when the given folders are collapsed, in order."""
+        rows: List[int] = []
+        position = 0
+        for folder in sorted(collapsed):
+            if folder < position:
+                continue  # inside a range that is already hidden
+            rows.extend(range(position, folder + 1))
+            position = self.subtree_end[folder]
+        if not rows:
+            return range(len(self.entries))
+        rows.extend(range(position, len(self.entries)))
+        return rows
+
+    def matching_rows(self, query: str) -> Tuple[List[int], int]:
+        """Rows shown for a filter, and how many of them are files.
+
+        An entry matches when its relative path contains the query. Descendants of a
+        matching folder contain the folder's path, so they match by themselves; only
+        the ancestors of a match have to be added.
+        """
+        shown = bytearray(query in key for key in self.search_key)
+        file_total = sum(compress(self.is_file, shown))
+        parent = self.parent
+        for folder in set(compress(parent, shown)):
+            while folder >= 0 and not shown[folder]:
+                shown[folder] = 1
+                folder = parent[folder]
+        return list(compress(range(len(shown)), shown)), file_total
+
+    def rename_file(self, old_path: str, new_path: str) -> int:
+        """Replace a file's entry, keep its folder sorted, and return its new index."""
+        index = self.file_index.pop(old_path)
+        old = self.entries[index]
+        name = os.path.basename(new_path)
+        folder = self.parent[index]
+
+        # A folder's own files come after its subfolders, as one contiguous run.
+        first = index
+        while first > 0 and self.is_file[first - 1] and self.parent[first - 1] == folder:
+            first -= 1
+        end = self.subtree_end[folder] if folder >= 0 else len(self.entries)
+
+        siblings = self.entries[first:end]
+        del siblings[index - first]
+        position = bisect_right([e.name.lower() for e in siblings], name.lower())
+        siblings.insert(
+            position,
+            MP3TreeEntry(
+                kind=old.kind,
+                path=new_path,
+                relative_path=os.path.join(old.parent_relative, name),
+                parent_relative=old.parent_relative,
+                name=name,
+                depth=old.depth,
+            ),
+        )
+        self.entries[first:end] = siblings
+        for i, entry in enumerate(siblings, first):
+            self.search_key[i] = entry.relative_path.replace("\\", "/").lower()
+            self.file_index[entry.path] = i
+        return first + position
+
+
+class _Baseline(NamedTuple):
+    """What a file held on disk when it was last read."""
+
+    tags: Dict[str, str]
+    cover: Optional[Tuple[str, bytes]]       # (mime, thumbnail cache key)
+    stamp: Optional[Tuple[int, int]]         # (mtime_ns, size)
+
+
+class _CoverView(NamedTuple):
+    """What the cover panel shows. The picture bytes themselves are not kept."""
+
+    label: str                               # mime type, or the chosen file's name
+    thumb: Optional["Image.Image"]           # None: no Pillow, or not decodable
+
+
+def _decode_thumbnail(data: bytes) -> Optional["Image.Image"]:
+    """Decode a cover to preview size. Slow for large pictures: background threads only."""
+    if Image is None:
+        return None
+    try:
+        image = Image.open(io.BytesIO(data))
+        # Lets the JPEG decoder skip detail that the preview cannot show.
+        image.draft("RGB", (_COVER_THUMB_PX * 2, _COVER_THUMB_PX * 2))
+        return ImageOps.contain(
+            image.convert("RGB"), (_COVER_THUMB_PX, _COVER_THUMB_PX)
+        )
+    except Exception:
+        return None
+
+
+class _ThumbCache:
+    """Least-recently-used cover thumbnails, keyed by a digest of the picture bytes.
+
+    Songs of one album usually embed the same picture, so browsing an album decodes it
+    once. Safe to use from any thread.
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._lock = threading.Lock()
+        self._items: "OrderedDict[bytes, Optional[Image.Image]]" = OrderedDict()
+
+    def lookup(self, key: bytes) -> Tuple[bool, Optional["Image.Image"]]:
+        with self._lock:
+            if key not in self._items:
+                return False, None
+            self._items.move_to_end(key)
+            return True, self._items[key]
+
+    def add(self, data: bytes) -> Tuple[bytes, Optional["Image.Image"]]:
+        key = hashlib.blake2b(data, digest_size=16).digest()
+        found, thumb = self.lookup(key)
+        if not found:
+            thumb = _decode_thumbnail(data)
+            with self._lock:
+                self._items[key] = thumb
+                if len(self._items) > self._capacity:
+                    self._items.popitem(last=False)
+        return key, thumb
+
+
+class _LatestWorker:
+    """One background thread that only ever runs the newest request.
+
+    Clicking through files quickly queues several requests; those replaced before they
+    start are dropped without touching the disk.
+    """
+
+    def __init__(self, run: Callable[[Any], None]) -> None:
+        self._run = run
+        self._requests: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def submit(self, request: Any) -> None:
+        self._requests.put(request)
+
+    def _loop(self) -> None:
+        while True:
+            request = self._requests.get()
+            while not self._requests.empty():
+                request = self._requests.get()
+            self._run(request)
+
+
+class _Job:
+    """Progress and cancel state of the running bulk action."""
+
+    def __init__(self, label: str, total: int) -> None:
+        self.label = label
+        self.total = total
+        self.done = 0
+        self.cancel = threading.Event()
+
+    def progress(self, done: int, _total: int) -> None:
+        """Called from pool threads; the main thread polls ``done``."""
+        if done > self.done:
+            self.done = done
+
+    def status_text(self) -> str:
+        if self.cancel.is_set():
+            return "Canceling..."
+        if self.total == 1:
+            return f"{self.label}..."
+        return f"{self.label} {self.done:,}/{self.total:,}"
 
 
 class _LoadingOverlay(ctk.CTkFrame):
@@ -127,8 +373,6 @@ class _LoadingOverlay(ctk.CTkFrame):
             corner_radius=0,
             **kwargs,
         )
-        self.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 8))
-
         # Center container
         inner = ctk.CTkFrame(self, fg_color="transparent")
         inner.place(relx=0.5, rely=0.5, anchor="center")
@@ -143,18 +387,20 @@ class _LoadingOverlay(ctk.CTkFrame):
         self._spinner_label.pack(pady=(0, 8))
 
         # Loading text
-        ctk.CTkLabel(
-            inner,
-            text="กำลังโหลดไฟล์...",
-            font=font_small,
-            text_color=C_MUTED,
-        ).pack()
+        self._text_label = ctk.CTkLabel(
+            inner, text="", font=font_small, text_color=C_MUTED
+        )
+        self._text_label.pack()
 
         self._frame_idx = 0
         self._job: Optional[str] = None
+        self._found: Callable[[], int] = lambda: 0
 
-    def show(self) -> None:
-        """Show the loading overlay and start animation."""
+    def show(self, found: Callable[[], int]) -> None:
+        """Show the overlay; ``found`` returns how many files were scanned so far."""
+        self.hide()
+        self._found = found
+        self.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 8))
         self.tkraise()
         self._animate()
 
@@ -163,12 +409,16 @@ class _LoadingOverlay(ctk.CTkFrame):
         if self._job is not None:
             self.after_cancel(self._job)
             self._job = None
-        self.grid_remove()
+        # Not grid_remove(): customtkinter would grid it again when the scaling changes.
+        self.grid_forget()
 
     def _animate(self) -> None:
-        """Animate the spinner."""
+        """Advance the spinner and the file count."""
         self._frame_idx = (self._frame_idx + 1) % len(self._SPINNER_FRAMES)
         self._spinner_label.configure(text=self._SPINNER_FRAMES[self._frame_idx])
+        count = self._found()
+        text = "กำลังโหลดไฟล์..."
+        self._text_label.configure(text=f"{text} พบ {count:,} ไฟล์" if count else text)
         self._job = self.after(self._ANIM_INTERVAL_MS, self._animate)
 
 
@@ -200,43 +450,53 @@ class App(ctk.CTk):
 
         self._folder_path = ""
         self._selected_file: Optional[str] = None
-        self._selected_cover: Optional[CoverArt] = None
+        # The file whose values the form shows; None while a selection is loading, so
+        # that one file's values are never stored as another file's draft.
+        self._form_path: Optional[str] = None
+        self._selected_cover: Optional[_CoverView] = None
         self._pending_cover_path: Optional[str] = None
-        self._pending_cover_name = ""
-        self._cover_preview_image = None
+        self._pending_cover: Optional[_CoverView] = None
+        self._pending_request: Optional[object] = None  # newest chosen image being read
+        self._form_enabled = True
         self._cover_preview_photo = None
         self._rename_entry: Optional[ctk.CTkEntry] = None
+        # Unsaved edits per file. A file without a draft is as it is on disk.
         self._file_drafts: Dict[str, Dict[str, str]] = {}
+        self._baselines: Dict[str, _Baseline] = {}
+        self._thumbs = _ThumbCache(_COVER_CACHE_SIZE)
 
-        # Tree data model — STATE lives here, not inside widgets. The view
-        # (`self._tree`, a virtualized widget pool) renders only what is visible.
-        # `_tree_entries` is the full ordered scan; the derived collections below
-        # are rebuilt on every folder load. (Note: `self._entries`, set later in
-        # `_build_editor_panel`, is the unrelated tag-editor form-field map.)
+        # Tree data model: STATE lives here, not inside widgets. The view
+        # (`self._tree`) renders only what is visible. `_index` holds the structure of
+        # the last scan; the rest is per-entry state. (Note: `self._entries`, set later
+        # in `_build_editor_panel`, is the unrelated tag-editor form-field map.)
+        self._index = _TreeIndex([])
         self._tree_entries: List[MP3TreeEntry] = []
         self._file_entries: List[MP3TreeEntry] = []
-        self._folder_entries: Dict[str, MP3TreeEntry] = {}
         self._checked: Dict[str, bool] = {}            # file abs path -> checked
+        self._checked_counts: List[int] = []           # per entry: checked files below it
+        self._checked_total = 0
         self._expanded: Dict[str, bool] = {}           # folder rel path -> expanded
-        self._folder_descendants: Dict[str, List[MP3TreeEntry]] = {}
-        self._visible_entries: List[MP3TreeEntry] = []
+        self._visible_rows: Sequence[int] = ()         # entry indices, in order
+        self._matching_files: Optional[int] = None     # None when no filter is active
         self._cancel_load = threading.Event()
         self._search_job: Optional[str] = None
         self._left_width = _LEFT_PANEL_DEFAULT_WIDTH
         self._splitter_dragging = False
-        self._fill_layout_locked = False
+
+        self._select_worker = _LatestWorker(self._run_selection)
+        self._selection_request: Optional[Tuple[str, Optional[_Baseline]]] = None
+        self._job: Optional[_Job] = None
+        self._closing = False
+        self._status_state = "ok"
 
         self._build_ui()
-
-        # Lock the fill-containers so they stop shrink-wrapping to the
-        # virtualized tree's tiny natural height (see _lock_fill_layout). We poll
-        # until the window has a real size, because locking at 1x1 freezes it.
-        self.after(50, self._lock_fill_layout)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _detect_font_family(self) -> str:
-        available_fonts = set(tkfont.families(self))
+        # Ask Tk about these few names only; listing every installed font is slow.
         for font_name in THAI_FONT_PRIORITY:
-            if font_name in available_fonts:
+            actual = self.tk.call("font", "actual", (font_name, 12), "-family")
+            if str(actual).lower() == font_name.lower():
                 return font_name
         return "TkDefaultFont"
 
@@ -258,27 +518,6 @@ class App(ctk.CTk):
         self._build_editor_panel(content)
         self._build_status_bar()
 
-    def _lock_fill_layout(self) -> None:
-        """Stop the tree's fill-containers from shrink-wrapping their children.
-
-        `content` and the folder-tree panel are sized by their parent geometry
-        manager (pack-expand / weighted grid cell), not by their content. The
-        virtualized tree's rows are place()d and request no height, so with
-        geometry propagation left on, the weighted tree row collapses and drags
-        the whole left panel down to ~header height. Disabling propagation fixes
-        it — but only once real sizes exist, so we poll until the window is laid
-        out (locking at 1x1 would freeze the panels at that size).
-        """
-        if self._fill_layout_locked:
-            return
-        if self._content.winfo_height() <= 1:
-            self.after(50, self._lock_fill_layout)
-            return
-        self._fill_layout_locked = True
-        self._content.grid_propagate(False)
-        self._file_panel.grid_propagate(False)
-        self._tree.lock_fill()
-
     def _build_topbar(self) -> None:
         bar = ctk.CTkFrame(self, height=56, corner_radius=0, fg_color=C_SURFACE)
         bar.pack(fill="x")
@@ -296,18 +535,20 @@ class App(ctk.CTk):
             side="left", fill="y", padx=14, pady=10
         )
 
-        ctk.CTkButton(
+        open_button = ctk.CTkButton(
             bar,
             text="Open Folder",
             font=self._font_small,
             fg_color=C_ACCENT,
             hover_color=C_ACCENT_HOVER,
-            text_color=("white", "white"),
+            text_color=C_ON_ACCENT,
             width=132,
             height=36,
             corner_radius=8,
             command=self._pick_folder,
-        ).pack(side="left", pady=8)
+        )
+        open_button.pack(side="left", pady=8)
+        self._job_buttons = [open_button]
 
         self._path_label = ctk.CTkLabel(
             bar,
@@ -565,7 +806,7 @@ class App(ctk.CTk):
         action_bar.columnconfigure(0, weight=3)
         action_bar.columnconfigure(1, weight=2)
 
-        ctk.CTkButton(
+        fill_button = ctk.CTkButton(
             action_bar,
             text="Fill Title from Filename",
             font=self._font_small,
@@ -577,7 +818,8 @@ class App(ctk.CTk):
             height=42,
             corner_radius=8,
             command=self._fill_titles,
-        ).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        )
+        fill_button.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
         self._save_button = ctk.CTkButton(
             action_bar,
@@ -585,12 +827,13 @@ class App(ctk.CTk):
             font=self._font_heading,
             fg_color=C_SUCCESS,
             hover_color=C_SUCCESS_HOVER,
-            text_color=("white", "white"),
+            text_color=C_ON_ACCENT,
             height=42,
             corner_radius=8,
             command=self._save,
         )
         self._save_button.grid(row=0, column=1, sticky="ew")
+        self._job_buttons += [fill_button, self._save_button]
 
     def _build_rename_row(self, parent: ctk.CTkFrame) -> None:
         row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -622,7 +865,7 @@ class App(ctk.CTk):
         )
         self._rename_entry.pack(fill="x")
 
-        ctk.CTkButton(
+        rename_button = ctk.CTkButton(
             row,
             text="Rename File",
             font=self._font_small,
@@ -635,7 +878,9 @@ class App(ctk.CTk):
             width=112,
             corner_radius=8,
             command=self._rename_selected_file,
-        ).grid(row=0, column=1, sticky="se")
+        )
+        rename_button.grid(row=0, column=1, sticky="se")
+        self._job_buttons.append(rename_button)
 
     def _build_title_action(self, parent: ctk.CTkFrame) -> None:
         label_row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -762,19 +1007,20 @@ class App(ctk.CTk):
             command=self._clear_pending_cover,
         ).grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 8))
 
-        ctk.CTkButton(
+        apply_button = ctk.CTkButton(
             button_bar,
             text="Apply Cover",
             font=self._font_small,
             fg_color=C_ACCENT,
             hover_color=C_ACCENT_HOVER,
-            text_color=("white", "white"),
+            text_color=C_ON_ACCENT,
             height=40,
             corner_radius=8,
             command=self._apply_cover,
-        ).grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        )
+        apply_button.grid(row=1, column=0, sticky="ew", padx=(0, 6))
 
-        ctk.CTkButton(
+        remove_button = ctk.CTkButton(
             button_bar,
             text="Remove Cover",
             font=self._font_small,
@@ -786,7 +1032,9 @@ class App(ctk.CTk):
             height=40,
             corner_radius=8,
             command=self._remove_cover,
-        ).grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        )
+        remove_button.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        self._job_buttons += [apply_button, remove_button]
 
     def _build_status_bar(self) -> None:
         ctk.CTkFrame(self, height=1, fg_color=C_BORDER, corner_radius=0).pack(
@@ -820,6 +1068,22 @@ class App(ctk.CTk):
             anchor="e",
         )
         self._count_label.pack(side="right", padx=(0, 14))
+
+        # Shown only while a bulk action runs (see _set_job_controls).
+        self._cancel_button = ctk.CTkButton(
+            bar,
+            text="Cancel",
+            font=self._font_xsmall,
+            fg_color="transparent",
+            hover_color=C_SURFACE_ALT,
+            text_color=C_MUTED,
+            border_width=1,
+            border_color=C_BORDER,
+            width=72,
+            height=24,
+            corner_radius=7,
+            command=self._cancel_job,
+        )
 
     def _pick_folder(self) -> None:
         folder = self._ask_directory()
@@ -862,197 +1126,350 @@ class App(ctk.CTk):
             return path
         return "..." + path[-69:]
 
-    def _load_folder(
-        self,
-        folder: str,
-        *,
-        selected_path: Optional[str] = None,
-        checked_paths: Optional[set[str]] = None,
-    ) -> None:
-        # Cancel any in-progress load
-        self._cancel_load.set()
-        self._cancel_load = threading.Event()
-        cancel_event = self._cancel_load
+    # ---- background work ---------------------------------------------------
 
-        # Clear the model immediately. The view reuses its recycled widget pool,
-        # so we only blank out the data — no per-row widget destruction.
-        self._tree_entries = []
-        self._file_entries = []
-        self._folder_entries = {}
-        self._checked = {}
-        self._expanded = {}
-        self._folder_descendants = {}
-        self._visible_entries = []
-        self._tree.set_items([], reset=True)
+    def _post(self, callback: Callable[[], None]) -> None:
+        """Run a callback on the Tk main thread. For use from background threads."""
+        try:
+            self.after(0, callback)
+        except (RuntimeError, tk.TclError):
+            pass  # the window is already gone
+
+    def _run_bg(
+        self,
+        work: Callable[[], Any],
+        done: Callable[[Any], None],
+        failed: Callable[[Exception], None],
+    ) -> None:
+        """Run ``work`` on a daemon thread, then ``done(result)`` on the main thread.
+
+        ``work`` must not touch Tk. If it raises, ``failed(error)`` runs instead.
+        """
+
+        def runner() -> None:
+            try:
+                result = work()
+            except Exception as exc:
+                error = exc  # `exc` itself is unset when this block ends
+                self._post(lambda: failed(error))
+            else:
+                self._post(lambda: done(result))
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _start_job(
+        self,
+        label: str,
+        total: int,
+        work: Callable[[Callable[[int, int], None], threading.Event], Any],
+        done: Callable[[Any, bool], None],
+        *,
+        error_prefix: str,
+    ) -> None:
+        """Run a bulk action: progress in the status bar, Cancel, one at a time.
+
+        ``work(progress, cancel)`` runs in the background; ``done(result, canceled)``
+        runs on the main thread. The buttons that start a job stay disabled meanwhile, so
+        two jobs never write at the same time.
+        """
+        if self._job is not None:
+            return
+        job = _Job(label, total)
+        self._job = job
+        self._set_job_controls(running=True, can_cancel=total > 1)
+        self._poll_job(job)
+
+        def finish(report: Callable[[], None], *, failed: bool) -> None:
+            self._job = None
+            if self._closing and not failed:
+                self.destroy()
+                return
+            self._closing = False  # stay open to show what went wrong
+            self._set_job_controls(running=False)
+            report()
+
+        self._run_bg(
+            lambda: work(job.progress, job.cancel),
+            lambda result: finish(
+                lambda: done(result, job.cancel.is_set()),
+                failed=isinstance(result, BulkResult) and bool(result.errors),
+            ),
+            lambda error: finish(
+                lambda: self._set_status(f"{error_prefix}: {error}", state="error"),
+                failed=True,
+            ),
+        )
+
+    def _poll_job(self, job: _Job) -> None:
+        if self._job is not job or self._closing:
+            return
+        self._set_status(job.status_text(), state="busy")
+        self.after(_JOB_POLL_MS, self._poll_job, job)
+
+    def _set_job_controls(self, *, running: bool, can_cancel: bool = False) -> None:
+        for button in self._job_buttons:
+            button.configure(state="disabled" if running else "normal")
+        if can_cancel:
+            self._cancel_button.pack(side="right", padx=(0, 10), before=self._count_label)
+        else:
+            self._cancel_button.pack_forget()
+
+    def _cancel_job(self) -> None:
+        if self._job is not None:
+            self._job.cancel.set()
+            self._set_status(self._job.status_text(), state="busy")
+
+    def _on_close(self) -> None:
+        """Close the window, but never in the middle of writing an MP3 file.
+
+        If a write failed, the window stays open with the error; closing again closes it.
+        """
+        if self._job is None:
+            self.destroy()
+            return
+        self._closing = True
+        self._job.cancel.set()
+        self._set_status("Finishing the current file before closing...", state="busy")
+
+    @staticmethod
+    def _bulk_message(done_text: str, result: BulkResult, canceled: bool) -> str:
+        parts = [done_text]
+        if result.unchanged:
+            parts[0] += f", unchanged {len(result.unchanged):,}"
+        if result.errors:
+            path, reason = result.errors[0]
+            parts.append(
+                f"{len(result.errors):,} error(s), first: {os.path.basename(path)}: {reason}"
+            )
+        if canceled:
+            parts.append(f"canceled, {len(result.skipped):,} not started")
+        return " | ".join(parts)
+
+    def _after_write(self, result: BulkResult) -> None:
+        """Forget what was cached about written files and re-read the selected one."""
+        for path in result.written:
+            self._baselines.pop(path, None)
+        if self._selected_file in result.written:
+            self._request_selection()
+
+    # ---- loading a folder --------------------------------------------------
+
+    def _load_folder(self, folder: str) -> None:
+        # A newer load supersedes the one in progress.
+        self._cancel_load.set()
+        cancel_event = threading.Event()
+        self._cancel_load = cancel_event
+
+        # Clear the model immediately; the view keeps its recycled rows.
+        self._set_tree(_TreeIndex([]))
         self._file_drafts.clear()
+        self._baselines.clear()
         self._selected_file = None
-        self._selected_cover = None
-        self._pending_cover_path = None
-        self._pending_cover_name = ""
-        self._selected_label.configure(text="No file selected")
+        self._selection_request = None  # ignore a file that is still being read
+        self._form_path = None
+        self._drop_pending_cover()
+        self._set_text(self._selected_label, "No file selected")
         self._search_var.set("")
+        if self._search_job is not None:
+            self.after_cancel(self._search_job)
+            self._search_job = None
+        self._refresh_tree(reset_scroll=True)
         self._clear_form()
         self._show_current_cover(None)
 
-        # Show loading overlay and set busy status
-        self._loading_overlay.show()
+        found = [0]
+        self._loading_overlay.show(lambda: found[0])
         self._set_status("กำลังโหลดไฟล์...", state="busy")
 
-        def _do_load() -> Optional[list]:
-            """Load entries in background thread."""
-            entries = list_mp3_tree(folder)
+        def report(count: int) -> None:
+            found[0] = count
+
+        def work() -> _TreeIndex:
+            return _TreeIndex(
+                list_mp3_tree(folder, cancel=cancel_event, progress=report)
+            )
+
+        def done(index: _TreeIndex) -> None:
             if cancel_event.is_set():
-                return None
-            return entries
-
-        def _finish(entries: Optional[list]) -> None:
-            """Finish loading on main thread."""
+                return
             self._loading_overlay.hide()
-
-            if entries is None or not entries:
-                self._tree_badge.configure(text="0 files")
-                self._count_label.configure(text="")
+            if not index.entries:
                 self._set_status("No MP3 files found in this folder", state="error")
                 return
-
-            # Build the data model from the scan results.
-            self._tree_entries = entries
-            self._file_entries = [e for e in entries if e.kind == "file"]
-            self._folder_entries = {
-                e.relative_path: e for e in entries if e.kind == "folder"
-            }
-            # Files start checked (preserving the prior default); folders start
-            # expanded. A rename reload passes the previously-checked set instead.
-            if checked_paths is not None:
-                self._checked = {
-                    e.path: (e.path in checked_paths) for e in self._file_entries
-                }
-            else:
-                self._checked = {e.path: True for e in self._file_entries}
-            self._expanded = {rel: True for rel in self._folder_entries}
-
-            # Finalize tree structure and render the visible window.
-            self._build_folder_descendants()
+            self._set_tree(index)
             self._refresh_tree(reset_scroll=True)
             self._set_status(
                 f"Loaded {len(self._file_entries)} MP3 files from subfolders",
                 state="ok",
             )
+            self._on_file_select(self._file_entries[0].path)
 
-            # Select target entry
-            target_entry = None
-            if selected_path:
-                target_entry = next(
-                    (e for e in self._file_entries if e.path == selected_path),
-                    None,
-                )
-            if target_entry is None and self._file_entries:
-                target_entry = self._file_entries[0]
-            if target_entry is not None:
-                self._on_file_select(target_entry.path, target_entry)
+        def failed(error: Exception) -> None:
+            if cancel_event.is_set():
+                return
+            self._loading_overlay.hide()
+            self._set_status(f"Error loading folder: {error}", state="error")
 
-        # Start background load
-        def worker() -> None:
-            try:
-                entries = _do_load()
-                self.after(0, lambda: _finish(entries))
-            except Exception as e:
-                self._loading_overlay.hide()
-                self._set_status(f"Error loading folder: {e}", state="error")
+        self._run_bg(work, done, failed)
 
-        threading.Thread(target=worker, daemon=True).start()
+    # ---- tree model --------------------------------------------------------
 
-    def _ancestor_paths(self, relative_path: str) -> List[str]:
-        ancestors: List[str] = []
-        current = os.path.dirname(relative_path)
-        while current:
-            ancestors.append(current)
-            current = os.path.dirname(current)
-        ancestors.reverse()
+    def _set_tree(self, index: _TreeIndex) -> None:
+        """Install a scan result. Files start checked, folders start expanded."""
+        self._index = index
+        self._tree_entries = index.entries
+        self._file_entries = index.files()
+        self._checked = dict.fromkeys(index.file_index, True)
+        self._checked_counts = list(index.file_count)
+        self._checked_total = len(self._file_entries)
+        self._expanded = dict.fromkeys(index.folder_index, True)
+
+    def _on_row_check(self, index: int, checked: bool) -> None:
+        """A checkbox was toggled in the tree view (folder or file)."""
+        entry = self._tree_entries[index]
+        if entry.kind == "folder":
+            before = self._checked_counts[index]
+            for i in range(index, self._index.subtree_end[index]):
+                if self._index.is_file[i]:
+                    self._checked[self._tree_entries[i].path] = checked
+                else:
+                    self._checked_counts[i] = self._index.file_count[i] if checked else 0
+            self._add_checked(index, self._checked_counts[index] - before)
+            self._tree.refresh_visible()
+            total = self._index.file_count[index]
+            action = "Selected" if checked else "Deselected"
+            self._set_status(f"{action} {total} files in {entry.name}", state="ok")
+        elif self._checked[entry.path] != checked:
+            self._checked[entry.path] = checked
+            changed = self._add_checked(index, 1 if checked else -1)
+            self._tree.refresh_rows([index, *changed])
+        self._update_counts()
+
+    def _add_checked(self, index: int, difference: int) -> List[int]:
+        """Adjust the checked totals above an entry; returns the folders changed."""
+        ancestors = self._index.ancestors(index)
+        for folder in ancestors:
+            self._checked_counts[folder] += difference
+        self._checked_total += difference
         return ancestors
 
-    def _build_folder_descendants(self) -> None:
-        self._folder_descendants = {path: [] for path in self._folder_entries}
-
-        for file_entry in self._file_entries:
-            for ancestor in self._ancestor_paths(file_entry.relative_path):
-                if ancestor in self._folder_descendants:
-                    self._folder_descendants[ancestor].append(file_entry)
-
-    def _on_row_check(self, entry: MP3TreeEntry, checked: bool) -> None:
-        """A checkbox was toggled in the tree view (folder or file)."""
+    def _on_row_click(self, index: int) -> None:
+        """A row was clicked: folders expand/collapse, files get selected."""
+        entry = self._tree_entries[index]
         if entry.kind == "folder":
-            descendants = self._folder_descendants.get(entry.relative_path, [])
-            for file_entry in descendants:
-                self._checked[file_entry.path] = checked
-            self._tree.refresh_visible()
-            self._update_counts()
-            if descendants:
-                action = "Selected" if checked else "Deselected"
-                self._set_status(
-                    f"{action} {len(descendants)} files in "
-                    f"{os.path.basename(entry.relative_path)}",
-                    state="ok",
-                )
-        else:
-            self._checked[entry.path] = checked
-            # Re-render so the row's ancestor folders update their tri-state count.
-            self._tree.refresh_visible()
-            self._update_counts()
-
-    def _on_row_click(self, entry: MP3TreeEntry) -> None:
-        """A row's name was clicked: folders expand/collapse, files get selected."""
-        if entry.kind == "folder":
-            self._expanded[entry.relative_path] = not self._expanded.get(
-                entry.relative_path, True
-            )
+            self._expanded[entry.relative_path] = not self._expanded[entry.relative_path]
             self._refresh_tree()
         else:
-            self._on_file_select(entry.path, entry)
+            self._on_file_select(entry.path)
 
-    def _on_file_select(self, path: str, entry: MP3TreeEntry) -> None:
+    # ---- selecting a file --------------------------------------------------
+
+    def _on_file_select(self, path: str) -> None:
         self._store_current_file_draft()
 
-        self._selected_file = path
-        # Re-render visible rows so the active-row highlight follows the selection,
-        # then make sure the selected row is scrolled into view.
-        self._tree.refresh_visible()
-        self._tree.scroll_to(path)
-        self._selected_label.configure(text=entry.relative_path.replace("\\", " / "))
+        previous, self._selected_file = self._selected_file, path
+        self._form_path = None  # the form shows another file until this one is read
+        index = self._index.file_index[path]
+        rows = [index]
+        if previous is not None:
+            rows.append(self._index.file_index[previous])
+        self._tree.refresh_rows(rows)
+        relative_path = self._tree_entries[index].relative_path
+        self._set_text(self._selected_label, relative_path.replace("\\", " / "))
+        self._request_selection()
+        self.after(_LOADING_HINT_MS, self._show_loading_hint, self._selection_request)
+        self._tree.scroll_to(index)
 
-        self._cancel_load.set()
-        cancel_token = threading.Event()
-        self._cancel_load = cancel_token
-        self._set_status("Loading tags...", state="busy")
+    def _show_loading_hint(self, request: Tuple[str, Optional[_Baseline]]) -> None:
+        if request is self._selection_request and self._form_path is None:
+            self._set_form_enabled(False)  # typing now would be lost
+            self._set_status("Loading tags...", state="busy")
 
-        def worker() -> None:
-            tags = dict(self._file_drafts.get(path) or load_mp3_tags(path))
-            cover = get_cover_art(path)
-            if cancel_token.is_set():
-                return
+    def _request_selection(self) -> None:
+        """Read the selected file in the background, replacing any older request."""
+        path = self._selected_file
+        self._selection_request = (path, self._baselines.get(path))
+        self._select_worker.submit(self._selection_request)
 
-            def update_ui() -> None:
-                self._file_drafts[path] = dict(tags)
-                self._fill_form(tags)
-                self._set_rename_value(path)
-                self._selected_cover = cover
-                if not self._pending_cover_path:
-                    self._show_current_cover(cover)
-                else:
-                    self._show_pending_cover()
+    def _run_selection(self, request: Tuple[str, Optional[_Baseline]]) -> None:
+        """Select worker thread: read one file, then show it if it is still wanted."""
+        path, baseline = request
+        try:
+            baseline, thumb = self._read_selection(path, baseline)
+        except Exception as exc:
+            message = f"Could not read {os.path.basename(path)}: {exc}"
+            self._post(lambda: self._selection_failed(request, message))
+            return
+        self._post(lambda: self._show_selection(request, baseline, thumb))
+
+    def _read_selection(
+        self, path: str, known: Optional[_Baseline]
+    ) -> Tuple[_Baseline, Optional["Image.Image"]]:
+        """Tags and cover thumbnail of a file. An unchanged known file is not parsed."""
+        if known is not None and known.stamp and file_stamp(path) == known.stamp:
+            if known.cover is None:
+                return known, None
+            found, thumb = self._thumbs.lookup(known.cover[1])
+            if found:
+                return known, thumb
+
+        tags, cover, stamp = load_tags_and_cover(path)
+        if cover is None:
+            return _Baseline(tags, None, stamp), None
+        key, thumb = self._thumbs.add(cover.data)
+        return _Baseline(tags, (cover.mime, key), stamp), thumb
+
+    def _show_selection(
+        self,
+        request: Tuple[str, Optional[_Baseline]],
+        baseline: _Baseline,
+        thumb: Optional["Image.Image"],
+    ) -> None:
+        if request is not self._selection_request:
+            return  # another file was selected meanwhile
+        path = request[0]
+        self._baselines[path] = baseline
+        # After a bulk action the form is already loaded and may hold newer typing.
+        if self._form_path != path:
+            self._fill_form(self._file_drafts.get(path) or baseline.tags)
+            self._set_rename_value(path)
+            self._form_path = path
+            if self._job is None:
                 self._set_status(os.path.basename(path), state="ok")
+        self._selected_cover = (
+            _CoverView(baseline.cover[0], thumb) if baseline.cover else None
+        )
+        self._show_cover()
 
-            self.after(0, update_ui)
+    def _selection_failed(
+        self, request: Tuple[str, Optional[_Baseline]], message: str
+    ) -> None:
+        if request is not self._selection_request:
+            return
+        if self._form_path is None:
+            self._clear_form()  # it still showed the previous file
+            self._selected_cover = None
+            self._show_cover()
+            self._set_form_enabled(False)
+        self._set_status(message, state="error")
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _set_form_enabled(self, enabled: bool) -> None:
+        if enabled == self._form_enabled:
+            return
+        self._form_enabled = enabled
+        for entry in (*self._entries.values(), self._rename_entry):
+            if entry is not None:
+                entry.configure(state="normal" if enabled else "disabled")
 
     def _clear_form(self) -> None:
+        self._set_form_enabled(True)  # a disabled entry ignores every change
         for entry in self._entries.values():
             entry.delete(0, "end")
         if self._rename_entry is not None:
             self._rename_entry.delete(0, "end")
 
     def _fill_form(self, tags: Dict[str, str]) -> None:
+        self._set_form_enabled(True)
         for field_name, entry in self._entries.items():
             entry.delete(0, "end")
             value = tags.get(field_name, "")
@@ -1060,9 +1477,19 @@ class App(ctk.CTk):
                 entry.insert(0, value)
 
     def _store_current_file_draft(self) -> None:
-        if not self._selected_file:
+        """Keep the form as its file's draft, if it differs from what is on disk."""
+        path = self._form_path
+        if path is None:
             return
-        self._file_drafts[self._selected_file] = self._form_data()
+        form = self._form_data()
+        baseline = self._baselines.get(path)
+        if baseline is None or form != baseline.tags:
+            self._file_drafts[path] = form
+        elif self._job is None:
+            self._file_drafts.pop(path, None)
+        elif path in self._file_drafts:
+            # The running job may be writing the older draft, so this one still counts.
+            self._file_drafts[path] = form
 
     def _set_rename_value(self, file_path: Optional[str]) -> None:
         if self._rename_entry is None:
@@ -1075,7 +1502,7 @@ class App(ctk.CTk):
         self._rename_entry.insert(0, os.path.splitext(os.path.basename(file_path))[0])
 
     def _use_rename_as_title(self) -> None:
-        if self._rename_entry is None:
+        if self._rename_entry is None or self._form_path != self._selected_file:
             return
 
         rename_value = self._rename_entry.get().strip()
@@ -1083,11 +1510,16 @@ class App(ctk.CTk):
             self._set_status("Enter a rename value first", state="error")
             return
 
-        title_entry = self._entries["title"]
-        title_entry.delete(0, "end")
-        title_entry.insert(0, rename_value)
+        self._set_title(rename_value)
         self._store_current_file_draft()
         self._set_status("Copied Rename value to Title", state="ok")
+
+    def _set_title(self, title: str) -> None:
+        title_entry = self._entries["title"]
+        title_entry.delete(0, "end")
+        title_entry.insert(0, title)
+
+    # ---- cover panel -------------------------------------------------------
 
     def _choose_cover_image(self) -> None:
         image_path = filedialog.askopenfilename(
@@ -1098,43 +1530,61 @@ class App(ctk.CTk):
                 ("PNG", "*.png"),
             ],
         )
-        if not image_path:
-            return
+        if image_path:
+            self._set_pending_cover(image_path)
 
-        self._pending_cover_path = image_path
-        self._pending_cover_name = os.path.basename(image_path)
-        self._show_pending_cover()
-        self._set_status(
-            f"Selected cover image {self._pending_cover_name} for the checked files",
-            state="ok",
-        )
+    def _set_pending_cover(self, image_path: str) -> None:
+        """Decode the chosen image once; the thumbnail is reused while it is pending."""
+        name = os.path.basename(image_path)
+        self._drop_pending_cover()  # Apply must not use the previous choice meanwhile
+        request = self._pending_request = object()
+
+        def work() -> Optional["Image.Image"]:
+            with open(image_path, "rb") as image_file:
+                return self._thumbs.add(image_file.read())[1]
+
+        def done(thumb: Optional["Image.Image"]) -> None:
+            if request is not self._pending_request:
+                return  # cleared, or another image was chosen
+            self._pending_cover_path = image_path
+            self._pending_cover = _CoverView(name, thumb)
+            self._show_cover()
+            self._set_status(
+                f"Selected cover image {name} for the checked files", state="ok"
+            )
+
+        def failed(error: Exception) -> None:
+            if request is not self._pending_request:
+                return
+            self._show_cover()
+            self._set_status(
+                f"Could not read selected cover image: {error}", state="error"
+            )
+
+        self._run_bg(work, done, failed)
+
+    def _drop_pending_cover(self) -> None:
+        self._pending_request = None
+        self._pending_cover_path = None
+        self._pending_cover = None
 
     def _clear_pending_cover(self) -> None:
-        self._pending_cover_path = None
-        self._pending_cover_name = ""
-        self._show_current_cover(self._selected_cover)
+        self._drop_pending_cover()
+        self._show_cover()
         self._set_status("Cleared pending cover image", state="ok")
 
-    def _show_pending_cover(self) -> None:
-        if not self._pending_cover_path:
+    def _show_cover(self) -> None:
+        """Show the image waiting to be applied, or else the selected file's cover."""
+        if self._pending_cover is None:
             self._show_current_cover(self._selected_cover)
             return
-
-        try:
-            with open(self._pending_cover_path, "rb") as image_file:
-                image_data = image_file.read()
-        except OSError as exc:
-            self._pending_cover_path = None
-            self._pending_cover_name = ""
-            self._show_current_cover(self._selected_cover)
-            self._set_status(f"Could not read selected cover image: {exc}", state="error")
-            return
-
         self._cover_state_var.set("Selected image ready to apply")
-        self._cover_hint_var.set(self._pending_cover_name)
-        self._update_cover_preview(image_data, fallback_text="Selected cover image")
+        self._cover_hint_var.set(self._pending_cover.label)
+        self._update_cover_preview(
+            self._pending_cover.thumb, fallback_text="Selected cover image"
+        )
 
-    def _show_current_cover(self, cover: Optional[CoverArt]) -> None:
+    def _show_current_cover(self, cover: Optional[_CoverView]) -> None:
         self._selected_cover = cover
         if cover is None:
             self._cover_state_var.set("Current file has no embedded cover")
@@ -1143,30 +1593,26 @@ class App(ctk.CTk):
             return
 
         self._cover_state_var.set("Embedded cover art found")
-        self._cover_hint_var.set(cover.mime)
-        self._update_cover_preview(cover.data, fallback_text="Embedded cover art")
+        self._cover_hint_var.set(cover.label)
+        self._update_cover_preview(cover.thumb, fallback_text="Embedded cover art")
 
     def _clear_cover_preview(self, text: str) -> None:
-        self._cover_preview_image = None
         self._cover_preview_photo = None
         self._cover_preview._text = text
         self._cover_preview._image = None
         self._cover_preview._label.configure(image="", text=text)
 
-    def _update_cover_preview(self, image_data: bytes, fallback_text: str) -> None:
-        if Image is None or ImageOps is None or ImageTk is None:
+    def _update_cover_preview(
+        self, thumb: Optional["Image.Image"], fallback_text: str
+    ) -> None:
+        if ImageTk is None:
             self._clear_cover_preview(f"{fallback_text}\nInstall Pillow for preview")
             return
-
-        try:
-            image = Image.open(io.BytesIO(image_data))
-            image = ImageOps.contain(image.convert("RGB"), (180, 180))
-        except Exception:
+        if thumb is None:
             self._clear_cover_preview(fallback_text)
             return
 
-        self._cover_preview_image = image
-        self._cover_preview_photo = ImageTk.PhotoImage(image)
+        self._cover_preview_photo = ImageTk.PhotoImage(thumb)
         self._cover_preview._text = ""
         self._cover_preview._image = self._cover_preview_photo
         self._cover_preview._label.configure(image=self._cover_preview_photo, text="")
@@ -1175,19 +1621,6 @@ class App(ctk.CTk):
         return {
             field_name: self._entries[field_name].get().strip() for field_name in FIELDS
         }
-
-    def _build_save_drafts(self, paths: List[str]) -> Dict[str, Dict[str, str]]:
-        self._store_current_file_draft()
-
-        drafts: Dict[str, Dict[str, str]] = {}
-        for path in paths:
-            draft = self._file_drafts.get(path)
-            if draft is None:
-                draft = load_mp3_tags(path)
-                self._file_drafts[path] = dict(draft)
-            drafts[path] = dict(draft)
-
-        return drafts
 
     def _confirm_rename(self, current_path: str, new_name: str) -> bool:
         dialog = _ConfirmDialog(
@@ -1238,85 +1671,91 @@ class App(ctk.CTk):
             self._set_status("No files available to select", state="error")
             return
 
-        should_check = not all(
-            self._checked.get(e.path) for e in self._file_entries
-        )
-        for entry in self._file_entries:
-            self._checked[entry.path] = should_check
+        total = len(self._file_entries)
+        should_check = self._checked_total != total
+        self._checked = dict.fromkeys(self._checked, should_check)
+        if should_check:
+            self._checked_counts = list(self._index.file_count)
+            self._checked_total = total
+        else:
+            self._checked_counts = [0] * len(self._tree_entries)
+            self._checked_total = 0
 
         self._tree.refresh_visible()
         self._update_counts()
-        if should_check:
-            self._set_status(f"Selected {len(self._file_entries)} files", state="ok")
-        else:
-            self._set_status(f"Deselected {len(self._file_entries)} files", state="ok")
+        action = "Selected" if should_check else "Deselected"
+        self._set_status(f"{action} {total} files", state="ok")
+
+    # ---- rename ------------------------------------------------------------
 
     def _rename_selected_file(self) -> None:
         self._store_current_file_draft()
         if not self._selected_file:
             self._set_status("Select a file before renaming", state="error")
             return
-        if self._rename_entry is None:
+        if self._rename_entry is None or self._job is not None:
             return
+        if self._form_path != self._selected_file:
+            self._set_status("Wait until the file has loaded", state="busy")
+            return  # the rename box still shows the previous file's name
 
         new_name = self._rename_entry.get().strip()
         if not new_name:
             self._set_status("Enter a new filename before renaming", state="error")
             return
 
-        current_name = os.path.splitext(os.path.basename(self._selected_file))[0]
-        if new_name == current_name:
+        old_path = self._selected_file
+        if new_name == os.path.splitext(os.path.basename(old_path))[0]:
             self._set_status("Filename is unchanged", state="ok")
             return
 
-        if not self._confirm_rename(self._selected_file, new_name):
+        if not self._confirm_rename(old_path, new_name):
             self._set_status("Rename canceled", state="ok")
             return
 
-        old_path = self._selected_file
-        checked_paths = set(self._checked_paths())
+        def done(new_path: str, _canceled: bool) -> None:
+            if new_path != old_path:
+                self._move_file_in_model(old_path, new_path)
+            self._set_status(
+                f"Renamed file to {os.path.basename(new_path)}", state="ok"
+            )
 
-        self._set_status("Renaming file...", state="busy")
+        self._start_job(
+            "Renaming file",
+            1,
+            lambda _progress, _cancel: rename_mp3_file(old_path, new_name),
+            done,
+            error_prefix="Could not rename file",
+        )
 
-        def worker() -> None:
-            try:
-                new_path = rename_mp3_file(old_path, new_name)
-            except Exception as exc:
-                self.after(
-                    0,
-                    lambda: self._set_status(f"Could not rename file: {exc}", state="error"),
-                )
-                return
+    def _move_file_in_model(self, old_path: str, new_path: str) -> None:
+        """Follow a rename on disk: every per-file state moves to the new path."""
+        index = self._index.rename_file(old_path, new_path)
+        self._file_entries = self._index.files()
+        self._checked[new_path] = self._checked.pop(old_path)
+        for per_file in (self._file_drafts, self._baselines):
+            if old_path in per_file:
+                per_file[new_path] = per_file.pop(old_path)
 
-            restored_checked_paths = {
-                new_path if path == old_path else path
-                for path in checked_paths
-            }
-
-            def update_ui() -> None:
-                if old_path in self._file_drafts:
-                    self._file_drafts[new_path] = self._file_drafts.pop(old_path)
-                self._load_folder(
-                    self._folder_path,
-                    selected_path=new_path,
-                    checked_paths=restored_checked_paths,
-                )
-                self._set_status(f"Renamed file to {os.path.basename(new_path)}", state="ok")
-
-            self.after(0, update_ui)
-
-        threading.Thread(target=worker, daemon=True).start()
+        if self._selected_file == old_path:
+            self._selected_file = new_path
+            relative_path = self._tree_entries[index].relative_path
+            self._set_text(self._selected_label, relative_path.replace("\\", " / "))
+            if self._form_path == old_path:
+                self._form_path = new_path
+                self._set_rename_value(new_path)
+            self._request_selection()
+        self._refresh_tree()
+        if self._selected_file == new_path:
+            self._tree.scroll_to(index)
 
     def _checked_paths(self) -> List[str]:
-        return [e.path for e in self._file_entries if self._checked.get(e.path)]
+        return [e.path for e in self._file_entries if self._checked[e.path]]
+
+    # ---- tree view ---------------------------------------------------------
 
     def _schedule_tree_filter(self) -> None:
-        """Debounce filter input so visibility recomputes once typing settles.
-
-        Each keystroke reschedules a single ``after`` job instead of running the
-        O(folders x rows) visibility pass immediately, keeping typing smooth on
-        large folder trees.
-        """
+        """Debounce filter input so visibility recomputes once typing settles."""
         if self._search_job is not None:
             self.after_cancel(self._search_job)
         self._search_job = self.after(_SEARCH_DEBOUNCE_MS, self._run_tree_filter)
@@ -1333,224 +1772,247 @@ class App(ctk.CTk):
         virtualized view renders.
         """
         self._recompute_visible()
-        self._tree.set_items(self._visible_entries, reset=reset_scroll)
+        self._tree.set_items(self._visible_rows, reset=reset_scroll)
         self._update_counts()
 
     def _recompute_visible(self) -> None:
         query = self._search_var.get().strip().lower()
         if query:
-            visible_paths = self._visible_paths_for_query(query)
-            self._visible_entries = [
-                e for e in self._tree_entries if e.relative_path in visible_paths
-            ]
+            self._visible_rows, self._matching_files = self._index.matching_rows(query)
         else:
-            self._visible_entries = [
-                e for e in self._tree_entries if not self._has_collapsed_ancestor(e)
-            ]
+            self._matching_files = None
+            self._visible_rows = self._index.visible_rows(
+                self._index.folder_index[relative_path]
+                for relative_path, expanded in self._expanded.items()
+                if not expanded
+            )
 
-    def _visible_paths_for_query(self, query: str) -> set[str]:
-        visible_paths: set[str] = set()
-        separator = os.sep
+    def _bind_tree_row(self, index: int) -> _RowPaint:
+        """View callback: what the row of this entry looks like right now.
 
-        for folder in self._folder_entries.values():
-            if query not in folder.relative_path.replace("\\", "/").lower():
-                continue
-
-            visible_paths.add(folder.relative_path)
-            visible_paths.update(self._ancestor_paths(folder.relative_path))
-
-            prefix = folder.relative_path + separator
-            for entry in self._tree_entries:
-                if entry.relative_path == folder.relative_path:
-                    visible_paths.add(entry.relative_path)
-                elif entry.relative_path.startswith(prefix):
-                    visible_paths.add(entry.relative_path)
-
-        for file_entry in self._file_entries:
-            if query not in file_entry.relative_path.replace("\\", "/").lower():
-                continue
-
-            visible_paths.add(file_entry.relative_path)
-            visible_paths.update(self._ancestor_paths(file_entry.relative_path))
-
-        return visible_paths
-
-    def _has_collapsed_ancestor(self, entry: MP3TreeEntry) -> bool:
-        for ancestor in self._ancestor_paths(entry.relative_path):
-            if ancestor in self._folder_entries and not self._expanded.get(
-                ancestor, True
-            ):
-                return True
-        return False
-
-    def _bind_tree_row(self, row: "_PooledRow", entry: MP3TreeEntry) -> None:
-        """View callback: render a recycled pooled row for ``entry``.
-
-        Pulls all per-row state from the data model (checked / expanded /
-        active / folder tri-state count) — the row widgets hold no state of
-        their own, which is what lets the pool be recycled during scroll.
+        This is the only place that turns the model into something visible. The view
+        keeps no state of its own, which is what lets it recycle rows during scroll.
         """
+        entry = self._tree_entries[index]
         indent = 14 + entry.depth * 20
         if entry.kind == "folder":
-            descendants = self._folder_descendants.get(entry.relative_path, [])
-            total = len(descendants)
-            checked = sum(1 for e in descendants if self._checked.get(e.path))
-            if total == 0:
-                count_text, count_color = "0/0", C_MUTED
+            total = self._index.file_count[index]
+            checked = self._checked_counts[index]
+            if checked == 0:
+                count_color = C_MUTED
+            elif checked == total:
+                count_color = C_TEXT
             else:
-                count_text = f"{checked}/{total}"
-                if 0 < checked < total:
-                    count_color = C_ACCENT
-                elif checked == total:
-                    count_color = C_TEXT
-                else:
-                    count_color = C_MUTED
-            row.bind_folder(
-                entry,
+                count_color = C_ACCENT
+            return _RowPaint(
+                is_folder=True,
                 indent=indent,
-                checked_all=total > 0 and checked == total,
-                count_text=count_text,
+                checked=checked == total,
+                arrow="▾" if self._expanded[entry.relative_path] else "▸",
+                name=entry.name,
+                count_text=f"{checked}/{total}",
                 count_color=count_color,
-                expanded=self._expanded.get(entry.relative_path, True),
+                active=False,
             )
-        else:
-            row.bind_file(
-                entry,
-                indent=indent,
-                checked=self._checked.get(entry.path, False),
-                active=entry.path == self._selected_file,
-            )
+        return _RowPaint(
+            is_folder=False,
+            indent=indent,
+            checked=self._checked[entry.path],
+            arrow="",
+            name=entry.name,
+            count_text="",
+            count_color=C_MUTED,
+            active=entry.path == self._selected_file,
+        )
 
     def _update_counts(self) -> None:
         total_files = len(self._file_entries)
-        visible_files = sum(1 for e in self._visible_entries if e.kind == "file")
-        checked_files = sum(1 for e in self._file_entries if self._checked.get(e.path))
+        checked_files = self._checked_total
 
-        if self._search_var.get().strip():
-            badge_text = f"{visible_files}/{total_files} files"
-        else:
+        if self._matching_files is None:
             badge_text = f"{total_files} files"
-
-        self._tree_badge.configure(text=badge_text)
-        self._count_label.configure(
-            text=f"{checked_files} selected" if checked_files else "0 selected"
-        )
-        self._save_button.configure(
-            text=f"Save Selected Files ({checked_files})"
-            if checked_files
-            else "Save Selected Files"
-        )
-
-        if total_files and checked_files == total_files:
-            self._select_all_button.configure(text="Deselect All")
         else:
-            self._select_all_button.configure(text="Select All")
+            badge_text = f"{self._matching_files}/{total_files} files"
+
+        self._set_text(self._tree_badge, badge_text)
+        self._set_text(self._count_label, f"{checked_files} selected" if total_files else "")
+        self._set_text(
+            self._save_button,
+            f"Save Selected Files ({checked_files})"
+            if checked_files
+            else "Save Selected Files",
+        )
+        self._set_text(
+            self._select_all_button,
+            "Deselect All"
+            if total_files and checked_files == total_files
+            else "Select All",
+        )
+
+    # ---- bulk actions ------------------------------------------------------
+
+    def _checked_paths_for_job(self) -> List[str]:
+        """Paths for a bulk action; empty (with a status message) if it cannot start."""
+        if self._job is not None:
+            return []
+        paths = self._checked_paths()
+        if not paths:
+            self._set_status("No files selected", state="error")
+        return paths
 
     def _fill_titles(self) -> None:
-        paths = self._checked_paths()
+        paths = self._checked_paths_for_job()
         if not paths:
-            self._set_status("No files selected", state="error")
             return
 
-        self._set_status(
-            f"Filling title from filename for {len(paths)} files...",
-            state="busy",
+        self._store_current_file_draft()
+        titles_before = {path: draft["title"] for path, draft in self._file_drafts.items()}
+
+        def title_before(path: str) -> Optional[str]:
+            baseline = self._baselines.get(path)
+            return titles_before.get(path, baseline.tags["title"] if baseline else None)
+
+        def done(result: BulkResult, canceled: bool) -> None:
+            self._store_current_file_draft()
+            # Files without a draft need nothing: their new title is on disk.
+            for path in result.written + result.unchanged:
+                title = build_title_from_filename(os.path.basename(path))
+                draft = self._file_drafts.get(path)
+                if draft is not None:
+                    if draft["title"] != title_before(path):
+                        continue  # typed after the job started
+                    draft["title"] = title
+                if path == self._form_path:
+                    self._set_title(title)
+            self._after_write(result)
+            self._set_status(
+                self._bulk_message(
+                    f"Filled {len(result.written):,} title(s) from filename",
+                    result,
+                    canceled,
+                ),
+                state="error" if result.errors else "ok",
+            )
+
+        self._start_job(
+            "Filling titles",
+            len(paths),
+            lambda progress, cancel: fill_titles_bulk(
+                paths, progress=progress, cancel=cancel
+            ),
+            done,
+            error_prefix="Could not fill titles",
         )
 
-        def worker() -> None:
-            updated_count, errors = fill_titles_from_filenames(paths)
-            ok = not errors
-            message = f"Filled {updated_count} title(s) from filename"
-            if errors:
-                message += f" | {len(errors)} error(s)"
-
-            def update_ui() -> None:
-                for path in paths:
-                    draft = dict(self._file_drafts.get(path) or load_mp3_tags(path))
-                    draft["title"] = build_title_from_filename(os.path.basename(path))
-                    self._file_drafts[path] = draft
-                self._set_status(message, state="ok" if ok else "error")
-                if self._selected_file and self._selected_file in paths:
-                    self._fill_form(self._file_drafts[self._selected_file])
-
-            self.after(0, update_ui)
-
-        threading.Thread(target=worker, daemon=True).start()
-
     def _apply_cover(self) -> None:
-        paths = self._checked_paths()
+        paths = self._checked_paths_for_job()
         if not paths:
-            self._set_status("No files selected", state="error")
             return
-        if not self._pending_cover_path:
+        image_path = self._pending_cover_path
+        if not image_path:
             self._set_status("Choose a cover image before applying", state="error")
             return
 
-        cover_name = os.path.basename(self._pending_cover_path)
-        self._set_status(f"Applying {cover_name} to {len(paths)} file(s)...", state="busy")
+        def done(result: BulkResult, canceled: bool) -> None:
+            if not canceled and self._pending_cover_path == image_path:
+                self._drop_pending_cover()
+            self._show_cover()
+            self._after_write(result)
+            self._set_status(
+                self._bulk_message(
+                    f"Applied cover art to {len(result.written):,} file(s)",
+                    result,
+                    canceled,
+                ),
+                state="error" if result.errors else "ok",
+            )
 
-        def worker() -> None:
-            try:
-                updated_count, errors = apply_cover_to_files(paths, self._pending_cover_path or "")
-            except Exception as exc:
-                self.after(
-                    0,
-                    lambda: self._set_status(f"Could not apply cover image: {exc}", state="error"),
-                )
-                return
-
-            ok = not errors
-            message = f"Applied cover art to {updated_count} file(s)"
-            if errors:
-                message += f" | {len(errors)} error(s)"
-
-            def update_ui() -> None:
-                self._set_status(message, state="ok" if ok else "error")
-                self._pending_cover_path = None
-                self._pending_cover_name = ""
-                if self._selected_file and self._selected_file in paths:
-                    self._selected_cover = get_cover_art(self._selected_file)
-                self._show_current_cover(self._selected_cover)
-
-            self.after(0, update_ui)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_job(
+            "Applying cover",
+            len(paths),
+            lambda progress, cancel: apply_cover_bulk(
+                paths, image_path, progress=progress, cancel=cancel
+            ),
+            done,
+            error_prefix="Could not apply cover image",
+        )
 
     def _remove_cover(self) -> None:
-        paths = self._checked_paths()
+        paths = self._checked_paths_for_job()
         if not paths:
-            self._set_status("No files selected", state="error")
             return
 
-        self._set_status(f"Removing cover art from {len(paths)} file(s)...", state="busy")
+        def done(result: BulkResult, canceled: bool) -> None:
+            self._drop_pending_cover()
+            self._show_cover()
+            self._after_write(result)
+            self._set_status(
+                self._bulk_message(
+                    f"Removed cover art from {len(result.written):,} file(s)",
+                    result,
+                    canceled,
+                ),
+                state="error" if result.errors else "ok",
+            )
 
-        def worker() -> None:
-            removed_count, errors = remove_cover_from_files(paths)
-            ok = not errors
-            message = f"Removed cover art from {removed_count} file(s)"
-            if errors:
-                message += f" | {len(errors)} error(s)"
-
-            def update_ui() -> None:
-                self._pending_cover_path = None
-                self._pending_cover_name = ""
-                if self._selected_file and self._selected_file in paths:
-                    self._selected_cover = get_cover_art(self._selected_file)
-                self._show_current_cover(self._selected_cover)
-                self._set_status(message, state="ok" if ok else "error")
-
-            self.after(0, update_ui)
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_job(
+            "Removing cover",
+            len(paths),
+            lambda progress, cancel: remove_cover_bulk(
+                paths, progress=progress, cancel=cancel
+            ),
+            done,
+            error_prefix="Could not remove cover art",
+        )
 
     def _save(self) -> None:
-        paths = self._checked_paths()
+        paths = self._checked_paths_for_job()
         if not paths:
-            self._set_status("No files selected", state="error")
             return
 
-        drafts = self._build_save_drafts(paths)
-        if not any(any(value for value in draft.values()) for draft in drafts.values()):
+        self._store_current_file_draft()
+        unread = [path for path in paths if path not in self._file_drafts]
+        if not unread:
+            self._confirm_and_save(paths, {})
+            return
+
+        def done(reads: Dict[str, TagRead], canceled: bool) -> None:
+            if canceled:
+                self._set_status("Save canceled", state="ok")
+            else:
+                # Otherwise the last "Reading tags n/total" stays up behind the dialog.
+                self._set_status(f"Ready to save {len(paths):,} file(s)", state="ok")
+                self._confirm_and_save(paths, reads)
+
+        self._start_job(
+            "Reading tags",
+            len(unread),
+            lambda progress, cancel: read_tags_bulk(
+                unread, fast=_FAST_READER_FOR_SAVE, progress=progress, cancel=cancel
+            ),
+            done,
+            error_prefix="Could not read tags",
+        )
+
+    def _build_save_drafts(
+        self, paths: List[str], reads: Dict[str, TagRead]
+    ) -> Dict[str, Dict[str, str]]:
+        """Each file's own draft, or its tags as just read from disk. Never reads files."""
+        self._store_current_file_draft()
+
+        drafts: Dict[str, Dict[str, str]] = {}
+        for path in paths:
+            draft = self._file_drafts.get(path)
+            if draft is None:
+                # A draft undone while the others were being read equals its baseline.
+                known = reads.get(path) or self._baselines[path]
+                draft = known.tags
+            drafts[path] = dict(draft)
+        return drafts
+
+    def _confirm_and_save(self, paths: List[str], reads: Dict[str, TagRead]) -> None:
+        drafts = self._build_save_drafts(paths, reads)
+        if not any(any(draft.values()) for draft in drafts.values()):
             self._set_status(
                 "No tag data found to save for the selected files",
                 state="error",
@@ -1561,261 +2023,139 @@ class App(ctk.CTk):
             self._set_status("Save canceled", state="ok")
             return
 
-        self._set_status(f"Saving {len(paths)} file(s) from individual drafts...", state="busy")
+        def done(result: BulkResult, canceled: bool) -> None:
+            for path in result.written + result.unchanged:
+                self._release_saved_draft(path, drafts[path])
+            self._after_write(result)
+            self._set_status(
+                self._bulk_message(
+                    f"Saved {len(result.written):,} file(s)", result, canceled
+                ),
+                state="error" if result.errors else "ok",
+            )
 
-        def worker() -> None:
-            saved_count, errors = save_tag_drafts_to_files(drafts)
-            ok = not errors
-            message = f"Saved {saved_count} file(s)"
-            if errors:
-                message += f" | {len(errors)} error(s)"
-            self.after(0, lambda: self._set_status(message, state="ok" if ok else "error"))
+        self._start_job(
+            "Saving",
+            len(drafts),
+            lambda progress, cancel: save_drafts_bulk(
+                drafts, fast=_FAST_READER_FOR_SAVE, progress=progress, cancel=cancel
+            ),
+            done,
+            error_prefix="Could not save",
+        )
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _release_saved_draft(self, path: str, saved: Dict[str, str]) -> None:
+        """Drop a draft that Save put on disk completely and that was not edited since."""
+        baseline = self._baselines.get(path)
+        if baseline is None or self._file_drafts.get(path) != saved:
+            return
+        # Save never clears a tag: a blanked field is still filled on disk.
+        if all(value or not baseline.tags[field] for field, value in saved.items()):
+            del self._file_drafts[path]
 
     def _toggle_mode(self) -> None:
         is_dark = ctk.get_appearance_mode() == "Dark"
         ctk.set_appearance_mode("light" if is_dark else "dark")
         self._mode_button.configure(text="Dark" if is_dark else "Light")
 
+    @staticmethod
+    def _set_text(widget, text: str) -> None:
+        """Set a widget's text only when it differs, to avoid a needless relayout."""
+        if widget.cget("text") != text:
+            widget.configure(text=text)
+
     def _set_status(self, message: str, state: str = "ok") -> None:
         self._status_var.set(message)
-        dot_color = {
-            "ok": C_DOT_OK,
-            "busy": C_DOT_BUSY,
-            "error": C_DOT_ERROR,
-        }.get(state, C_DOT_OK)
-        self._status_dot.configure(fg_color=dot_color)
+        if state != self._status_state:
+            self._status_state = state
+            dot_color = {
+                "ok": C_DOT_OK,
+                "busy": C_DOT_BUSY,
+                "error": C_DOT_ERROR,
+            }.get(state, C_DOT_OK)
+            self._status_dot.configure(fg_color=dot_color)
 
 
-class _PooledRow(ctk.CTkFrame):
-    """A single recycled tree row.
+class _RowPaint(NamedTuple):
+    """Everything needed to draw one row, computed from the model on demand."""
 
-    The view keeps a small pool of these and re-points them at different model
-    entries as the user scrolls, so the widget count stays constant (about one
-    screen's worth) regardless of library size. The row holds no persistent
-    state of its own: ``bind_folder`` / ``bind_file`` push everything in from the
-    model, which is what makes the pool safe to recycle.
+    is_folder: bool
+    indent: int
+    checked: bool
+    arrow: str
+    name: str
+    count_text: str
+    count_color: Tuple[str, str]
+    active: bool
+
+
+class _PooledRow:
+    """Canvas items of one recycled tree row.
+
+    Holds no entry state: ``row`` and ``paint`` only record what the items currently
+    show, so that repainting can skip the parts that did not change.
     """
 
-    def __init__(
-        self,
-        master,
-        *,
-        font,
-        font_bold,
-        on_check: Callable[["_PooledRow"], None],
-        on_click: Callable[["_PooledRow"], None],
-        on_wheel: Callable,
-    ) -> None:
-        # Fixed height is set in the constructor (not in place()) because CTk's
-        # place() wrapper rejects width/height kwargs; the virtualized layout
-        # positions each row by y-offset and relies on this constant height.
-        super().__init__(
-            master,
-            fg_color="transparent",
-            corner_radius=8,
-            height=_TREE_ROW_HEIGHT,
-        )
-        self.entry: Optional[MP3TreeEntry] = None
-        self._model_index = -1
-        self._kind: Optional[str] = None
-        self._active = False
-        self._hovered = False
-        self._font = font
-        self._font_bold = font_bold
-        self._on_check = on_check
-        self._on_click = on_click
+    __slots__ = ("tag", "check", "arrow", "name", "count", "row", "paint")
 
-        self.grid_columnconfigure(3, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-
-        self._indent = ctk.CTkFrame(
-            self, width=14, height=_TREE_ROW_HEIGHT, fg_color="transparent"
-        )
-        self._indent.grid(row=0, column=0, sticky="nsw")
-        self._indent.grid_propagate(False)
-
-        self._checked_var = tk.BooleanVar(value=False)
-        self._checkbox = ctk.CTkCheckBox(
-            self,
-            text="",
-            variable=self._checked_var,
-            width=18,
-            checkbox_width=16,
-            checkbox_height=16,
-            fg_color=C_ACCENT,
-            hover_color=C_ACCENT_HOVER,
-            border_width=2,
-            border_color=C_BORDER,
-            command=lambda: self._on_check(self),
-        )
-        self._checkbox.grid(row=0, column=1, padx=(0, 2))
-
-        # The branch arrow (folders only) and the right-aligned tri-state count
-        # (folders only) are gridded / ungridded by ``_layout_for`` per kind.
-        self._branch_label = ctk.CTkLabel(
-            self, text="", font=font_bold, text_color=C_MUTED, width=14
-        )
-        self._count_label = ctk.CTkLabel(
-            self, text="", font=font_bold, text_color=C_MUTED, anchor="e", width=54
-        )
-        self._button = ctk.CTkButton(
-            self,
-            text="",
-            font=font,
-            anchor="w",
-            fg_color="transparent",
-            hover_color=C_ROW_HOVER,
-            text_color=C_TEXT,
-            corner_radius=6,
-            height=30,
-            command=lambda: self._on_click(self),
-        )
-
-        # Hover highlight (file rows only) mirrors the original _FileRow.
-        for widget in (self, self._button):
-            widget.bind("<Enter>", lambda _e: self._set_hover(True))
-            widget.bind("<Leave>", lambda _e: self._set_hover(False))
-
-        # Wheel events anywhere on the row drive the virtualized scroll.
-        for widget in (
-            self,
-            self._indent,
-            self._checkbox,
-            self._branch_label,
-            self._count_label,
-            self._button,
-        ):
-            widget.bind("<MouseWheel>", on_wheel)
-
-    @property
-    def checked(self) -> bool:
-        return self._checked_var.get()
-
-    def _layout_for(self, kind: str) -> None:
-        """(Re)grid the name / branch / count for the given kind.
-
-        Folders show a branch arrow before the name and a tri-state count after
-        it; files keep the name tight against the checkbox (spanning the branch
-        column) with no count. We only re-grid when the slot's kind actually
-        changes, so steady scrolling over same-kind rows pays nothing here.
-        """
-        if self._kind == kind:
-            return
-        self._kind = kind
-        self._button.grid_forget()
-        self._branch_label.grid_forget()
-        self._count_label.grid_forget()
-        if kind == "folder":
-            self._branch_label.grid(row=0, column=2, sticky="w", padx=(0, 2))
-            self._button.grid(row=0, column=3, sticky="ew", padx=(0, 8))
-            self._count_label.grid(row=0, column=4, sticky="e", padx=(0, 8))
-        else:
-            self._button.grid(
-                row=0, column=2, columnspan=2, sticky="ew", padx=(2, 8)
-            )
-
-    def bind_folder(
-        self,
-        entry: MP3TreeEntry,
-        *,
-        indent: int,
-        checked_all: bool,
-        count_text: str,
-        count_color,
-        expanded: bool,
-    ) -> None:
-        self.entry = entry
-        self._active = False
-        self._hovered = False
-        self._layout_for("folder")
-        self._indent.configure(width=indent)
-        self._checked_var.set(checked_all)
-        self._branch_label.configure(text="▾" if expanded else "▸")
-        self._count_label.configure(text=count_text, text_color=count_color)
-        self._button.configure(
-            text=entry.name, font=self._font_bold, text_color=C_TEXT
-        )
-        self.configure(fg_color="transparent")
-
-    def bind_file(
-        self,
-        entry: MP3TreeEntry,
-        *,
-        indent: int,
-        checked: bool,
-        active: bool,
-    ) -> None:
-        self.entry = entry
-        self._active = active
-        self._hovered = False
-        self._layout_for("file")
-        self._indent.configure(width=indent)
-        self._checked_var.set(checked)
-        self._button.configure(text=entry.name, font=self._font)
-        self._apply_file_colors()
-
-    def _set_hover(self, hovered: bool) -> None:
-        if self._kind != "file":
-            return
-        self._hovered = hovered
-        self._apply_file_colors()
-
-    def _apply_file_colors(self) -> None:
-        if self._active:
-            self.configure(fg_color=C_ROW_SELECTED)
-            self._button.configure(text_color=C_ROW_SELECTED_TEXT)
-        elif self._hovered:
-            self.configure(fg_color=C_ROW_HOVER)
-            self._button.configure(text_color=C_TEXT)
-        else:
-            self.configure(fg_color="transparent")
-            self._button.configure(text_color=C_TEXT)
+    def __init__(self, view: tk.Canvas, number: int) -> None:
+        self.tag = f"slot{number}"
+        self.check = view.create_image(0, 0, anchor="w", tags=self.tag)
+        self.arrow = view.create_text(0, 0, tags=self.tag)
+        self.name = view.create_text(0, 0, anchor="w", tags=self.tag)
+        self.count = view.create_text(0, 0, anchor="e", tags=self.tag)
+        self.row = -1
+        self.paint: Optional[_RowPaint] = None
 
 
 class _VirtualTree(ctk.CTkFrame):
-    """Virtualized folder-tree view.
+    """Virtualized folder-tree view: one ``tk.Canvas`` with recycled rows.
 
-    Renders only the rows in the current viewport using a recycled pool of
-    ``_PooledRow`` widgets placed at absolute y-positions. With a fixed row
-    height a scroll offset maps directly to a model-index range, so widget count
-    and redraw cost stay flat whether the library has 50 files or 50,000.
+    Only the rows in the viewport have canvas items. With a fixed row height a scroll
+    offset maps directly to a range of rows, so the cost of a redraw stays flat whether
+    the library has 50 files or 50,000.
 
-    All row STATE (checked / expanded / active / counts) lives in the owner
-    (``App``); this view only knows the ordered list of currently-visible
-    entries and asks ``bind_row`` to paint each pooled widget.
+    All row STATE (checked / expanded / active / counts) lives in the owner (``App``).
+    This view knows the ordered list of visible entry indices and asks ``bind_row`` what
+    to paint for each. Everything here is in real pixels, after widget scaling.
     """
 
     def __init__(
         self,
         master,
         *,
-        bind_row: Callable[["_PooledRow", MP3TreeEntry], None],
-        on_check: Callable[[MP3TreeEntry, bool], None],
-        on_click: Callable[[MP3TreeEntry], None],
-        font,
-        font_bold,
+        bind_row: Callable[[int], _RowPaint],
+        on_check: Callable[[int, bool], None],
+        on_click: Callable[[int], None],
+        font: ctk.CTkFont,
+        font_bold: ctk.CTkFont,
     ) -> None:
         super().__init__(master, fg_color=C_SURFACE, corner_radius=0)
         self._bind_row = bind_row
         self._on_check_cb = on_check
         self._on_click_cb = on_click
-        self._font = font
-        self._font_bold = font_bold
+        self._row_font = font
+        self._row_font_bold = font_bold
 
-        self._items: List[MP3TreeEntry] = []
-        self._item_index: Dict[str, int] = {}
+        self._items: Sequence[int] = ()
         self._pool: List[_PooledRow] = []
         self._offset = 0
-        self._last_body_h = 0
+        self._width = 1
+        self._height = 1
+        self._active_row = -1
+        self._pointer_y: Optional[int] = None
+        self._region: Optional[Tuple[int, int]] = None
+        self._scroll_span: Optional[Tuple[float, float]] = None
+        self._fitted: Dict[Tuple[str, bool, int], str] = {}
 
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
 
-        self._body = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0)
-        self._body.grid(row=0, column=0, sticky="nsew")
-
+        # `_canvas` is taken: CTkFrame draws its own background on it.
+        self._view = tk.Canvas(
+            self, width=1, height=1, highlightthickness=0, borderwidth=0
+        )
+        self._view.grid(row=0, column=0, sticky="nsew")
         self._scrollbar = ctk.CTkScrollbar(
             self,
             command=self._on_scrollbar,
@@ -1824,156 +2164,366 @@ class _VirtualTree(ctk.CTkFrame):
         )
         self._scrollbar.grid(row=0, column=1, sticky="ns", padx=(2, 0))
 
-        self._body.bind("<Configure>", self._on_body_configure)
-        for widget in (self, self._body):
+        # Row backgrounds: at most one row is hovered and one is active.
+        self._hover_pill = self._view.create_image(0, 0, anchor="nw", state="hidden")
+        self._active_pill = self._view.create_image(0, 0, anchor="nw", state="hidden")
+        self._load_style()
+
+        self._view.bind("<Configure>", self._on_configure)
+        self._view.bind("<Button-1>", self._on_press)
+        self._view.bind("<Motion>", self._on_motion)
+        self._view.bind("<Leave>", self._on_leave)
+        for widget in (self, self._view):
             widget.bind("<MouseWheel>", self._on_wheel)
 
     # ---- public API used by App -------------------------------------------
 
-    def lock_fill(self) -> None:
-        """Stop the tree/body from shrink-wrapping their (place()d) children.
-
-        The body's rows are positioned with place() and contribute no requested
-        height, so with geometry propagation on, the tree would collapse instead
-        of filling its parent cell. This must run *after* the first map — doing
-        it while the widgets are still 1x1 would freeze them at that size.
-        """
-        self.grid_propagate(False)
-        self._body.grid_propagate(False)
-        self._redraw(force=True)
-
-    def set_items(self, items: List[MP3TreeEntry], *, reset: bool = False) -> None:
+    def set_items(self, items: Sequence[int], *, reset: bool = False) -> None:
+        """Show these entry indices (ascending), keeping the scroll offset."""
         self._items = items
-        self._item_index = {entry.path: i for i, entry in enumerate(items)}
         if reset:
             self._offset = 0
-        # Content changed: invalidate every slot so it rebinds.
-        for slot in self._pool:
-            slot._model_index = -1
         self._redraw(force=True)
 
     def refresh_visible(self) -> None:
-        """Rebind the currently-visible rows (state changed, list did not)."""
+        """Repaint every visible row (state changed, list did not)."""
         self._redraw(force=True)
 
-    def scroll_to(self, path: str) -> None:
-        idx = self._item_index.get(path)
-        if idx is None:
+    def refresh_rows(self, indices: Iterable[int]) -> None:
+        """Repaint only the rows of these entries, if they are on screen."""
+        for index in indices:
+            row = self._row_of(index)
+            if row >= 0 and self._pool:
+                slot = self._pool[row % len(self._pool)]
+                if slot.row == row:
+                    self._paint(slot, row)
+        self._place_pills()
+
+    def scroll_to(self, index: int) -> None:
+        """Scroll as little as possible to bring the entry's row into view."""
+        row = self._row_of(index)
+        if row < 0:
             return
-        height = self._body_height()
-        top = idx * _TREE_ROW_HEIGHT
-        bottom = top + _TREE_ROW_HEIGHT
+        top = row * self._row_px
         if top < self._offset:
             self._offset = top
-        elif bottom > self._offset + height:
-            self._offset = bottom - height
+        elif top + self._row_px > self._offset + self._height:
+            self._offset = top + self._row_px - self._height
+        else:
+            return
         self._redraw()
 
-    # ---- scroll plumbing ---------------------------------------------------
+    # ---- theme and scaling -------------------------------------------------
 
-    def _body_height(self) -> int:
-        height = self._body.winfo_height()
-        if height <= 1:
-            height = self._last_body_h or 400
-        return height
+    def _set_appearance_mode(self, mode_string: str) -> None:
+        super()._set_appearance_mode(mode_string)
+        self._load_style()
+        self._redraw(force=True)
 
-    def _on_body_configure(self, event) -> None:
-        self._last_body_h = event.height
-        self._redraw()
+    def _set_scaling(self, *args, **kwargs) -> None:
+        super()._set_scaling(*args, **kwargs)
+        self._load_style()
+        self._redraw(force=True)
+
+    def _px(self, value: float) -> int:
+        return round(self._apply_widget_scaling(value))
+
+    def _indent_px(self, paint: _RowPaint) -> int:
+        """Left edge of a row. Deep rows stop here so the checkbox never meets the count."""
+        limit = max(0, self._width - self._px(_TREE_MIN_ROW_WIDTH))
+        return min(self._px(paint.indent), limit)
+
+    def _load_style(self) -> None:
+        """Resolve colors, fonts, images and metrics for the current theme and scale."""
+        color = self._apply_appearance_mode
+        self._forget_paint()
+        self._row_px = max(1, self._px(_TREE_ROW_HEIGHT))
+        self._fonts = tuple(
+            tkfont.Font(root=self, font=self._apply_font_scaling(font))
+            for font in (self._row_font, self._row_font_bold)
+        )
+        box = self._px(_TREE_CHECKBOX_SIZE)
+        self._check_images = (
+            self._box_image(box, box, self._px(5), outline=color(C_BORDER), line=self._px(2)),
+            self._box_image(
+                box, box, self._px(5), fill=color(C_ACCENT), tick=color(C_ON_ACCENT)
+            ),
+        )
+        self._view.configure(bg=color(C_SURFACE))
+        self._load_pills()
+
+    def _load_pills(self) -> None:
+        color = self._apply_appearance_mode
+        size = (self._width, self._row_px, self._px(8))
+        hover = self._box_image(*size, fill=color(C_ROW_HOVER))
+        active = self._box_image(*size, fill=color(C_ROW_SELECTED))
+        self._view.itemconfigure(self._hover_pill, image=hover)
+        self._view.itemconfigure(self._active_pill, image=active)
+        # Last, because dropping an image that an item still shows is a Tk error.
+        self._pill_images = (hover, active)
+
+    def _forget_paint(self) -> None:
+        """Make the next repaint set every property again, images included."""
+        self._fitted.clear()
+        for slot in self._pool:
+            slot.paint = None
+            self._view.itemconfigure(slot.check, image="")
+
+    def _box_image(
+        self,
+        width: int,
+        height: int,
+        radius: int,
+        *,
+        fill: str = "",
+        outline: str = "",
+        line: int = 0,
+        tick: str = "",
+    ) -> tk.PhotoImage:
+        """A rounded box with smooth edges, which canvas shapes do not have."""
+        if Image is None:
+            # Square corners; only reached when Pillow is not installed.
+            photo = tk.PhotoImage(master=self, width=width, height=height)
+            photo.put(outline or fill, to=(0, 0, width, height))
+            if outline and width > 2 * line and height > 2 * line:
+                inside = self._apply_appearance_mode(C_SURFACE)
+                photo.put(inside, to=(line, line, width - line, height - line))
+            if tick:
+                third = width // 3
+                photo.put(tick, to=(third, third, width - third, height - third))
+            return photo
+
+        scale = 4
+        big_w, big_h = width * scale, height * scale
+        image = Image.new("RGBA", (big_w, big_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (0, 0, big_w - 1, big_h - 1),
+            radius * scale,
+            fill=fill or None,
+            outline=outline or None,
+            width=line * scale,
+        )
+        if tick:
+            points = [(0.27, 0.52), (0.44, 0.68), (0.74, 0.34)]
+            draw.line(
+                [(x * big_w, y * big_h) for x, y in points],
+                fill=tick,
+                width=round(big_w * 0.12),
+                joint="curve",
+            )
+        smooth = image.resize((width, height), Image.Resampling.BOX)
+        return ImageTk.PhotoImage(smooth, master=self)
+
+    # ---- events ------------------------------------------------------------
+
+    def _on_configure(self, event) -> None:
+        width_changed = event.width != self._width
+        self._width = event.width
+        self._height = event.height
+        if width_changed:
+            self._load_pills()
+            self._forget_paint()
+        self._redraw(force=width_changed)
 
     def _on_wheel(self, event) -> str:
-        if not self._items:
-            return "break"
         if event.delta:
             steps = -int(event.delta / 120) or (-1 if event.delta > 0 else 1)
-        else:
-            steps = 0
-        self._offset += steps * _TREE_ROW_HEIGHT * _TREE_WHEEL_ROWS
-        self._redraw()
+            self._offset += steps * self._row_px * _TREE_WHEEL_ROWS
+            self._redraw()
         return "break"
 
     def _on_scrollbar(self, *args) -> None:
-        if not self._items:
-            return
-        total_h = len(self._items) * _TREE_ROW_HEIGHT
-        height = self._body_height()
         if args[0] == "moveto":
-            self._offset = int(float(args[1]) * total_h)
+            self._offset = int(float(args[1]) * len(self._items) * self._row_px)
         elif args[0] == "scroll":
-            amount = int(args[1])
-            unit = args[2]
-            if unit == "units":
-                self._offset += amount * _TREE_ROW_HEIGHT * _TREE_WHEEL_ROWS
-            else:
-                self._offset += amount * height
+            step = self._row_px * _TREE_WHEEL_ROWS if args[2] == "units" else self._height
+            self._offset += int(args[1]) * step
         self._redraw()
 
-    def _handle_check(self, row: "_PooledRow") -> None:
-        if row.entry is not None:
-            self._on_check_cb(row.entry, row.checked)
+    def _slot_at(self, y: int) -> Optional[_PooledRow]:
+        """The slot under a viewport y position, or None below the last row."""
+        row = (y + self._offset) // self._row_px
+        if not self._pool or not 0 <= row < len(self._items):
+            return None
+        slot = self._pool[row % len(self._pool)]
+        return slot if slot.row == row else None
 
-    def _handle_click(self, row: "_PooledRow") -> None:
-        if row.entry is not None:
-            self._on_click_cb(row.entry)
+    def _on_press(self, event) -> None:
+        slot = self._slot_at(event.y)
+        if slot is None or slot.paint is None:
+            return
+        index = self._items[slot.row]
+        slack = self._px(4)
+        left = self._indent_px(slot.paint) - slack
+        right = left + self._px(_TREE_CHECKBOX_SIZE) + 2 * slack
+        if left <= event.x < right:
+            self._on_check_cb(index, not slot.paint.checked)
+        else:
+            self._on_click_cb(index)
 
-    def _ensure_pool(self, size: int) -> None:
-        while len(self._pool) < size:
-            row = _PooledRow(
-                self._body,
-                font=self._font,
-                font_bold=self._font_bold,
-                on_check=self._handle_check,
-                on_click=self._handle_click,
-                on_wheel=self._on_wheel,
-            )
-            row._model_index = -1
-            self._pool.append(row)
+    def _on_motion(self, event) -> None:
+        self._pointer_y = event.y
+        self._place_pills()
 
-    # ---- the core redraw ---------------------------------------------------
+    def _on_leave(self, _event) -> None:
+        self._pointer_y = None
+        self._place_pills()
+
+    # ---- drawing -----------------------------------------------------------
+
+    def _row_of(self, index: int) -> int:
+        """Visible row of an entry index, or -1 when it is filtered or collapsed away."""
+        row = bisect_left(self._items, index)
+        if row < len(self._items) and self._items[row] == index:
+            return row
+        return -1
 
     def _redraw(self, force: bool = False) -> None:
         total = len(self._items)
-        height = self._body_height()
-        total_h = total * _TREE_ROW_HEIGHT
-        max_offset = max(0, total_h - height)
-        self._offset = max(0, min(self._offset, max_offset))
-        offset = self._offset
+        content = total * self._row_px
+        self._offset = max(0, min(self._offset, content - self._height))
+        offset, height = self._offset, self._height
 
-        if total == 0:
+        # One row more than can be visible, so no two visible rows share a slot.
+        needed = height // self._row_px + 2
+        if len(self._pool) < needed:
             for slot in self._pool:
-                if slot._model_index != -1:
-                    slot.place_forget()
-                    slot._model_index = -1
-            self._scrollbar.set(0.0, 1.0)
-            return
+                self._hide(slot)
+            while len(self._pool) < needed:
+                self._pool.append(_PooledRow(self._view, len(self._pool)))
+            force = True
 
-        first = offset // _TREE_ROW_HEIGHT
-        window = height // _TREE_ROW_HEIGHT + 2
-        last = min(total - 1, first + window)
+        if force:
+            self._active_row = -1
+        first = offset // self._row_px
+        last = min(total, -(-(offset + height) // self._row_px))
+        size = len(self._pool)
+        for row in range(first, last):
+            slot = self._pool[row % size]
+            if force or slot.row != row:
+                self._paint(slot, row)
+        if force:
+            # Slots kept for rows just outside the viewport now show old state.
+            for slot in self._pool:
+                if not first <= slot.row < last:
+                    self._hide(slot)
 
-        # Pool must exceed the window so distinct visible indices never collide
-        # under the modulo slot assignment below.
-        self._ensure_pool(window + 2)
-        pool_size = len(self._pool)
+        # Rows sit at fixed content positions; scrolling only moves the viewport.
+        region = (self._width, max(content, height))
+        if region != self._region:
+            self._region = region
+            self._view.configure(scrollregion=(0, 0, *region))
+        self._view.yview_moveto(offset / region[1])
+        self._place_pills()
 
-        used = set()
-        for m in range(first, last + 1):
-            slot_index = m % pool_size
-            slot = self._pool[slot_index]
-            used.add(slot_index)
-            if force or slot._model_index != m:
-                self._bind_row(slot, self._items[m])
-                slot._model_index = m
-            # Height comes from the row's constructor (CTk's place() forbids it);
-            # relwidth makes the row span the body width minus the scrollbar.
-            slot.place(x=0, y=m * _TREE_ROW_HEIGHT - offset, relwidth=1.0)
+        span = (offset / region[1], (offset + height) / region[1])
+        if span != self._scroll_span:
+            self._scroll_span = span
+            self._scrollbar.set(*span)
 
-        for slot_index, slot in enumerate(self._pool):
-            if slot_index not in used and slot._model_index != -1:
-                slot.place_forget()
-                slot._model_index = -1
+    def _hide(self, slot: _PooledRow) -> None:
+        if slot.row >= 0:
+            self._view.itemconfigure(slot.tag, state="hidden")
+            slot.row = -1
+        slot.paint = None
 
-        self._scrollbar.set(offset / total_h, min(1.0, (offset + height) / total_h))
+    def _paint(self, slot: _PooledRow, row: int) -> None:
+        """Make the slot show a row, touching only the canvas items that differ."""
+        view, color = self._view, self._apply_appearance_mode
+        paint = self._bind_row(self._items[row])
+        old = slot.paint
+        kind_changed = old is None or old.is_folder != paint.is_folder
+        moved = slot.row != row or kind_changed or old.indent != paint.indent
+        indent = self._indent_px(paint)
+        name_x = indent + self._px(48 if paint.is_folder else 34)
+        right = self._width - self._px(8)
+
+        if moved:
+            middle = row * self._row_px + self._row_px // 2
+            view.coords(slot.check, indent, middle)
+            view.coords(slot.arrow, indent + self._px(32), middle)
+            view.coords(slot.name, name_x, middle)
+            view.coords(slot.count, right, middle)
+        if slot.row < 0:
+            view.itemconfigure(slot.tag, state="normal")
+
+        if old is None or old.checked != paint.checked:
+            view.itemconfigure(slot.check, image=self._check_images[paint.checked])
+        if old is None or old.arrow != paint.arrow:
+            view.itemconfigure(
+                slot.arrow, text=paint.arrow, font=self._fonts[1], fill=color(C_MUTED)
+            )
+        if old is None or (old.count_text, old.count_color) != (
+            paint.count_text,
+            paint.count_color,
+        ):
+            view.itemconfigure(
+                slot.count,
+                text=paint.count_text,
+                font=self._fonts[1],
+                fill=color(paint.count_color),
+            )
+        if (
+            moved
+            or old.name != paint.name
+            or old.active != paint.active
+            or len(old.count_text) != len(paint.count_text)
+        ):
+            space = right - name_x
+            if paint.count_text:
+                space -= self._fonts[1].measure(paint.count_text) + self._px(8)
+            view.itemconfigure(
+                slot.name,
+                text=self._fit(paint.name, paint.is_folder, space),
+                font=self._fonts[paint.is_folder],
+                fill=color(C_ROW_SELECTED_TEXT if paint.active else C_TEXT),
+            )
+
+        if paint.active:
+            self._active_row = row
+        elif self._active_row == row:
+            self._active_row = -1
+        slot.row = row
+        slot.paint = paint
+
+    def _fit(self, text: str, bold: bool, space: int) -> str:
+        """Shorten text with an ellipsis so it does not run under the folder count."""
+        key = (text, bold, space)
+        fitted = self._fitted.get(key)
+        if fitted is None:
+            measure = self._fonts[bold].measure
+            fitted, width = text, measure(text)
+            keep = len(text)
+            while width > space and keep > 0:
+                keep = min(keep - 1, keep * space // width) if space > 0 else 0
+                fitted = text[:keep].rstrip() + "…"
+                width = measure(fitted)
+            if width > space:
+                fitted = ""
+            if len(self._fitted) > 4096:
+                self._fitted.clear()
+            self._fitted[key] = fitted
+        return fitted
+
+    def _place_pills(self) -> None:
+        """Move the hover and active backgrounds to their rows."""
+        slot = None if self._pointer_y is None else self._slot_at(self._pointer_y)
+        hover_row = -1
+        if slot is not None and not slot.paint.is_folder and not slot.paint.active:
+            hover_row = slot.row
+        self._move_pill(self._hover_pill, hover_row)
+        self._move_pill(self._active_pill, self._active_row)
+        cursor = "hand2" if slot is not None else ""
+        if self._view["cursor"] != cursor:
+            self._view.configure(cursor=cursor)
+
+    def _move_pill(self, pill: int, row: int) -> None:
+        if row < 0:
+            self._view.itemconfigure(pill, state="hidden")
+        else:
+            self._view.coords(pill, 0, row * self._row_px)
+            self._view.itemconfigure(pill, state="normal")
 
 
 class _ConfirmDialog(ctk.CTkToplevel):
@@ -2055,7 +2605,7 @@ class _ConfirmDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             card,
-            text="Confirm Save",
+            text=title,
             font=heading_font,
             text_color=C_TEXT,
             anchor="w",
@@ -2119,7 +2669,7 @@ class _ConfirmDialog(ctk.CTkToplevel):
             font=font,
             fg_color=C_ACCENT,
             hover_color=C_ACCENT_HOVER,
-            text_color=("white", "white"),
+            text_color=C_ON_ACCENT,
             height=40,
             corner_radius=10,
             command=self._confirm,
@@ -2176,7 +2726,6 @@ class _ConfirmDialog(ctk.CTkToplevel):
 
 if __name__ == "__main__":
     app = App()
-    # Show window after event loop is ready and all widgets are laid out
-    # Delay allows Tkinter to process layout before rendering visible window
-    app.after(_WINDOW_DEICONIFY_DELAY_MS, app.deiconify)
+    # The window is built hidden; show it once the first layout is done.
+    app.after_idle(app.deiconify)
     app.mainloop()
